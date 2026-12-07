@@ -62,7 +62,11 @@ class Settings(BaseSettings):
     decision_memory_context_limit: int = 8
     max_risk_per_trade: float = 0.01
     max_daily_loss_pct: float = 0.03
+    # Total loss if every open stop is hit, as a share of equity (risk, not value).
     max_portfolio_heat: float = 0.10
+    # Value limits: one position, and all positions together, as a share of equity.
+    max_position_pct: float = 0.20
+    max_gross_exposure: float = 1.0
     max_open_positions: int = 6
     default_stop_atr_multiplier: float = 1.5
     default_rr_multiplier: float = 2.0

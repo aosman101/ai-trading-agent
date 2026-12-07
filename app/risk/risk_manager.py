@@ -19,6 +19,18 @@ _REGIME_POSITION_SCALE: Dict[str, float] = {
 
 
 class RiskManager:
+    """Turns an ensemble decision into a sized, bracketed order plan.
+
+    Three independent limits bound every position:
+
+    * ``max_risk_per_trade``  - loss if this trade's stop is hit, as a share of equity.
+    * ``max_portfolio_heat``  - the same loss summed over every open position plus
+      this one. This is risk at the stops, not position value.
+    * ``max_position_pct`` / ``max_gross_exposure`` - position value limits, so a
+      tight stop cannot turn a small risk budget into an oversized holding and a
+      gap through the stops cannot exceed the account.
+    """
+
     def __init__(self) -> None:
         self.settings = get_settings()
 
@@ -59,7 +71,13 @@ class RiskManager:
         open_positions: Mapping[str, float] | None = None,
         current_open_notional: float = 0.0,
         peak_equity: float | None = None,
+        current_open_risk: float = 0.0,
     ) -> RiskPlan:
+        """Size a trade.
+
+        ``current_open_risk`` is the money lost if every open position's stop is
+        hit; ``current_open_notional`` is their combined market value.
+        """
         open_positions = open_positions or {}
         reasons: list[str] = []
         notes: list[str] = []
@@ -85,25 +103,40 @@ class RiskManager:
         if dd_scale <= 0.0:
             reasons.append("Drawdown circuit breaker: equity drawdown exceeds 10%")
 
-        stop_distance = self._stop_distance(price=price, atr=atr, interval_width=interval_width)
+        stop_distance = max(self._stop_distance(price=price, atr=atr, interval_width=interval_width), 0.01)
+        safe_price = max(price, 0.01)
         risk_budget = equity * self.settings.max_risk_per_trade
         confidence_scale = clamp(decision.confidence, 0.25, 1.0)
         uncertainty_scale = clamp(1.0 - min(interval_width / max(price, 1e-9), 0.80), 0.25, 1.0)
-
-        # --- Regime-adaptive sizing ---
         regime_scale = self._regime_scale(decision.market_regime)
 
-        quantity = int(
-            (risk_budget / max(stop_distance, 0.01))
-            * confidence_scale
-            * uncertainty_scale
-            * regime_scale
-            * dd_scale
+        quantity = max(
+            0,
+            int((risk_budget / stop_distance) * confidence_scale * uncertainty_scale * regime_scale * dd_scale),
         )
-        quantity = max(0, quantity)
-
         if quantity <= 0 and not reasons:
             reasons.append("Calculated quantity is zero after risk sizing")
+
+        # --- Portfolio limits. Each can only shrink the position. ---
+        def apply_cap(limit_quantity: int, label: str) -> None:
+            nonlocal quantity
+            limit_quantity = max(0, limit_quantity)
+            if quantity <= limit_quantity:
+                return
+            quantity = limit_quantity
+            if quantity == 0:
+                reasons.append(f"{label} reduced quantity to zero")
+            else:
+                notes.append(f"{label} reduced position size")
+
+        if equity > 0 and quantity > 0:
+            remaining_risk = (equity * self.settings.max_portfolio_heat) - current_open_risk
+            apply_cap(int(max(remaining_risk, 0.0) / stop_distance), "Portfolio heat cap")
+        if equity > 0 and quantity > 0:
+            apply_cap(int((equity * self.settings.max_position_pct) / safe_price), "Position size cap")
+        if equity > 0 and quantity > 0:
+            remaining_exposure = (equity * self.settings.max_gross_exposure) - current_open_notional
+            apply_cap(int(max(remaining_exposure, 0.0) / safe_price), "Gross exposure cap")
 
         direction_multiplier = 1.0 if decision.direction == "long" else -1.0
         stop_loss = price - (direction_multiplier * stop_distance)
@@ -119,18 +152,9 @@ class RiskManager:
             reasons.append("Stop loss is below entry for short trade")
 
         notional = quantity * price
-        projected_heat = ((current_open_notional + notional) / equity) if equity > 0 else 0.0
-
-        if equity > 0 and projected_heat > self.settings.max_portfolio_heat:
-            remaining_notional = max((equity * self.settings.max_portfolio_heat) - current_open_notional, 0.0)
-            capped_qty = int(remaining_notional / max(price, 0.01))
-            quantity = max(0, capped_qty)
-            notional = quantity * price
-            if quantity == 0:
-                reasons.append("Portfolio heat cap reduced quantity to zero")
-            else:
-                notes.append("Portfolio heat cap reduced position size")
-            projected_heat = ((current_open_notional + notional) / equity) if equity > 0 else 0.0
+        risk_amount = quantity * stop_distance
+        projected_heat = ((current_open_risk + risk_amount) / equity) if equity > 0 else 0.0
+        projected_exposure = ((current_open_notional + notional) / equity) if equity > 0 else 0.0
 
         approved = len(reasons) == 0
         return RiskPlan(
@@ -141,7 +165,7 @@ class RiskManager:
             entry_price=price,
             stop_loss=round(float(stop_loss), 2),
             take_profit=round(float(take_profit), 2),
-            risk_amount=round(min(risk_budget, quantity * stop_distance), 2),
+            risk_amount=round(float(risk_amount), 2),
             notional=round(float(notional), 2),
             reasons=reasons,
             metadata={
@@ -151,8 +175,10 @@ class RiskManager:
                 "drawdown_scale": dd_scale,
                 "interval_width": interval_width,
                 "stop_distance": stop_distance,
+                "current_open_risk": current_open_risk,
                 "current_open_notional": current_open_notional,
                 "projected_portfolio_heat": projected_heat,
+                "projected_gross_exposure": projected_exposure,
                 "decision_rating": decision.rating,
                 "decision_risk_flags": list(decision.risk_flags),
                 "adversarial_review": dict(decision.debate),
