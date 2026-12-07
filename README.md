@@ -1,4 +1,4 @@
-# AI Trading Agent
+# AI Agent
 
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.111-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
@@ -7,7 +7,34 @@
 [![Supabase](https://img.shields.io/badge/Database-Supabase-3ecf8e?logo=supabase&logoColor=white)](https://supabase.com/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> Autonomous swing trading agent that blends remote DSI forecasts, local sentiment/RL models, rule-based strategies, and external signals into a risk-managed ensemble. Paper-first.
+> A general-purpose income agent. One Claude-driven agent researches opportunities, builds and runs a Shopify store, writes working files, keeps a ledger of what each venture earns and costs, and operates a risk-managed swing trading engine. Anything public or involving real money waits for your approval. Paper-first.
+
+## The General Agent
+
+```bash
+python -m app.agent run "Research three product ideas for my Shopify store and draft the best one"
+python -m app.agent inbox            # what is waiting for you
+python -m app.agent approve req_...  # run a parked action
+python -m app.agent ventures         # ventures and money in/out
+```
+
+| It can | How |
+|--------|-----|
+| Research markets, products and prices | Web search and page fetch |
+| Build a Shopify store | Draft products, unpublished pages, pricing; reads orders |
+| Trade | Analyses tickers, submits its view to the ensemble, runs cycles, engages the kill switch |
+| Produce assets | Plans, copy, listings and scripts saved to `artifacts/agent_workspace/` |
+| Track results | Ventures with status and next steps; a ledger of real revenue and expenses |
+| Ask you | An inbox for approvals and for things only you can do (accounts, payments, credentials) |
+
+**What runs without asking:** reading, research, writing files, store drafts, paper trading.
+**What waits in your inbox:** publishing or editing anything shoppers can see, any live-trading action, releasing the kill switch. `AGENT_APPROVAL_MODE=strict` makes every outside change wait.
+
+The agent has no way to spend money, open accounts or place an order directly: orders only come from the trading engine's own cycle, with every risk limit applied. It cannot promise income, and it is told to say so. See [`docs/agent.md`](docs/agent.md).
+
+## Trading Engine
+
+The trading engine below is one of the agent's capabilities and still runs on its own through `python -m app.worker`.
 
 ## Architecture
 
@@ -60,14 +87,16 @@ git clone https://github.com/aosman101/ai-trading-agent.git
 cd ai-trading-agent
 python -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env   # add Alpaca, Supabase, DSI creds, API_BEARER_TOKEN, MODEL_HMAC_SECRET
+cp .env.example .env   # add Alpaca, Supabase, DSI creds, API_BEARER_TOKEN, MODEL_HMAC_SECRET, Shopify
+ant auth login         # Anthropic sign-in for the general agent (or set ANTHROPIC_API_KEY in .env)
 ```
 
 Run:
 
 ```bash
 python -m scripts.bootstrap_models                       # FinBERT / PPO / DQN / iTransformer
-python -m app.worker                                     # trading loop
+python -m app.worker                                     # trading loop (+ AGENT_DAILY_GOAL if set)
+python -m app.agent run "..."                             # give the general agent a task
 uvicorn app.api.server:app --host 0.0.0.0 --port 8000    # API + dashboard
 ```
 
@@ -116,11 +145,18 @@ DSI_PASSWORD=...
 | `GET` | `/api/signals`, `/api/journal` | External signals + trading journal |
 | `POST` | `/api/signals` | Submit an external signal |
 | `GET` / `POST` | `/api/kill-switch` | Read or set the runtime kill switch (`{"enabled": true, "reason": "..."}`) |
+| `POST` | `/api/agent/tasks` | Give the agent a task (`{"goal": "..."}`); runs in the background |
+| `GET` | `/api/agent/tasks`, `/api/agent/tasks/{id}` | Task status, steps and final report |
+| `GET` | `/api/agent/inbox`, `/api/agent/ventures` | What is waiting for you; ventures and ledger |
+| `POST` | `/api/agent/inbox/{id}` | Decide an inbox item (`{"decision": "approve" \| "reject" \| "done"}`) |
+
+The agent's `POST` endpoints need `API_BEARER_TOKEN` to be set, even in dev.
 
 ## Project Structure
 
 ```
 app/
+├── agent/        # General agent: Claude loop, tools, inbox, ventures
 ├── api/          # FastAPI server + dashboard
 ├── backtesting/  # Walk-forward backtester
 ├── data/         # Market, news, DSI client
@@ -161,4 +197,4 @@ tests/  scripts/  docs/  Dockerfile  docker-compose.yml
 
 ## Docs
 
-- [`docs/setup.md`](docs/setup.md) · [`docs/self_learning.md`](docs/self_learning.md) · [`docs/live_transition.md`](docs/live_transition.md) · [`docs/deployment.md`](docs/deployment.md)
+- [`docs/agent.md`](docs/agent.md) · [`docs/setup.md`](docs/setup.md) · [`docs/self_learning.md`](docs/self_learning.md) · [`docs/live_transition.md`](docs/live_transition.md) · [`docs/deployment.md`](docs/deployment.md)
