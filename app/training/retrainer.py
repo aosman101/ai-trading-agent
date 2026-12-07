@@ -80,9 +80,29 @@ class ModelTrainer:
         ]
         return work.dropna().copy(), feature_columns
 
-    def bootstrap_all(self, symbols: Iterable[str] | None = None, *, persist: bool = True) -> ModelBundle:
+    @staticmethod
+    def _drop_holdout(frame: pd.DataFrame, holdout_bars: int) -> pd.DataFrame:
+        """Remove each symbol's most recent ``holdout_bars`` rows from a training frame."""
+        if holdout_bars <= 0 or frame.empty:
+            return frame
+        bars_from_end = frame.groupby("symbol").cumcount(ascending=False)
+        return frame[bars_from_end >= holdout_bars].copy()
+
+    def bootstrap_all(
+        self,
+        symbols: Iterable[str] | None = None,
+        *,
+        persist: bool = True,
+        holdout_bars: int = 0,
+    ) -> ModelBundle:
+        """Train a fresh bundle.
+
+        ``holdout_bars`` keeps the newest bars of every symbol out of training so
+        a candidate can be judged on data it has not seen.
+        """
         symbols = list(symbols or self.settings.symbols)
         universe_frame = self.market_data.fetch_universe_history(symbols=symbols)
+        universe_frame = self._drop_holdout(universe_frame, holdout_bars)
 
         itransformer = None
         try:

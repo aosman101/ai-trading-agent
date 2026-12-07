@@ -59,7 +59,10 @@ class EnsembleDecisionEngine:
         calibration = sum(item.get("calibration", 0.5) for item in history) / len(history)
         drawdown = sum(item.get("drawdown", 0.0) for item in history) / len(history)
         avg_edge = sum(item.get("avg_edge", 0.0) for item in history) / len(history)
-        samples = sum(item.get("samples", 0) for item in history)
+        # Each entry is already an aggregate over the lookback window, so the
+        # newest one says how much evidence exists. Summing them would count the
+        # same predictions once per cycle and defeat the small-sample penalty.
+        samples = history[-1].get("samples", 0)
 
         score = (
             0.35 * clamp(accuracy, 0.0, 1.0)

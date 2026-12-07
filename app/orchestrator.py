@@ -30,6 +30,24 @@ from app.utils.time import utc_now_iso
 
 logger = get_logger(__name__)
 
+# Broker statuses that mean an order was accepted for execution (as opposed to
+# rejected, cancelled or expired). "submitted" and "simulated" are this
+# project's own labels from before broker statuses were stored verbatim.
+_PLACED_ORDER_STATUSES = frozenset(
+    {
+        "submitted",
+        "simulated",
+        "accepted",
+        "new",
+        "pending_new",
+        "partially_filled",
+        "filled",
+        "held",
+        "exit_submitted",
+    }
+)
+_DSI_MODELS = ("nhits", "tft", "lightgbm")
+
 
 class TradingOrchestrator:
     def __init__(self) -> None:
@@ -46,6 +64,8 @@ class TradingOrchestrator:
         self.dsi_client = DSIClient()
         self.models: ModelBundle = self.model_trainer.load_or_bootstrap()
         self._model_lock = threading.Lock()
+        # Entries sent to the broker that are not yet visible as positions.
+        self._pending_entries: dict[str, dict[str, float]] = {}
         self._hydrate_model_performance()
 
         self.rule_strategies = [
@@ -121,12 +141,8 @@ class TradingOrchestrator:
             parsed = parsed.replace(tzinfo=timezone.utc)
         return parsed.astimezone(timezone.utc)
 
-    def _prediction_outcome(self, history_frame: pd.DataFrame, created_at: Any) -> float | None:
-        """Compute a blended multi-horizon return following a prediction.
-
-        Uses 1-bar, 3-bar, and 5-bar forward returns (weighted 0.5/0.3/0.2) to
-        reduce noise from single-bar luck while still rewarding timely signals.
-        """
+    def _prediction_anchor_index(self, history_frame: pd.DataFrame, created_at: Any) -> int | None:
+        """Index of the bar a prediction was made on, if a later bar exists to score it."""
         timestamp = self._parse_timestamp(created_at)
         if timestamp is None or history_frame.empty:
             return None
@@ -136,7 +152,21 @@ class TradingOrchestrator:
         anchor_idx = int(ds_values.searchsorted(search_point, side="right")) - 1
         if anchor_idx < 0 or anchor_idx + 1 >= len(history_frame):
             return None
+        return anchor_idx
 
+    def _prediction_outcome(self, history_frame: pd.DataFrame, created_at: Any) -> float | None:
+        """Compute a blended multi-horizon return following a prediction.
+
+        Uses 1-bar, 3-bar, and 5-bar forward returns (weighted 0.5/0.3/0.2) to
+        reduce noise from single-bar luck while still rewarding timely signals.
+        """
+        anchor_idx = self._prediction_anchor_index(history_frame, created_at)
+        if anchor_idx is None:
+            return None
+        return self._outcome_from_anchor(history_frame, anchor_idx)
+
+    @staticmethod
+    def _outcome_from_anchor(history_frame: pd.DataFrame, anchor_idx: int) -> float | None:
         entry_price = float(history_frame.iloc[anchor_idx]["close"])
         if entry_price == 0:
             return None
@@ -229,11 +259,23 @@ class TradingOrchestrator:
         per_scope_accuracy: dict[str, dict[str, list[float]]] = {}
         per_scope_calibration: dict[str, dict[str, list[float]]] = {}
 
+        # The repository returns newest first. The worker polls more often than
+        # bars close, so many predictions share one bar: keep the newest per bar
+        # (otherwise one outcome is counted many times), then walk oldest to
+        # newest so the decay weights below favour recent calls.
+        by_bar: dict[int, dict[str, Any]] = {}
         for prediction in recent_predictions:
-            prediction_symbol = str(prediction.get("symbol", ""))
-            if prediction_symbol != symbol:
+            if str(prediction.get("symbol", "")) != symbol:
                 continue
-            realized_return = self._prediction_outcome(history_frame, prediction.get("created_at"))
+            anchor_idx = self._prediction_anchor_index(history_frame, prediction.get("created_at"))
+            if anchor_idx is None or anchor_idx in by_bar:
+                continue
+            by_bar[anchor_idx] = prediction
+
+        for anchor_idx in sorted(by_bar):
+            prediction = by_bar[anchor_idx]
+            prediction_symbol = symbol
+            realized_return = self._outcome_from_anchor(history_frame, anchor_idx)
             if realized_return is None:
                 continue
             payload = prediction.get("payload") or {}
@@ -250,6 +292,9 @@ class TradingOrchestrator:
             for signal in expanded_signals:
                 model_name = str(signal.get("name", "")).strip()
                 if not model_name:
+                    continue
+                if (signal.get("metadata") or {}).get("unavailable"):
+                    # A placeholder for a model that returned nothing is not a prediction.
                     continue
                 direction = str(signal.get("direction", "flat"))
                 direction_multiplier = self._signal_direction_multiplier(direction)
@@ -397,7 +442,9 @@ class TradingOrchestrator:
         pending = self.repository.pending_external_signals(symbol)
         if not pending:
             return [], []
-        signals: list[ModelSignal] = []
+        # Ensemble weights are keyed by model name, so two signals from one
+        # source would collide. Rows arrive oldest first: the latest wins.
+        latest_by_source: dict[str, ModelSignal] = {}
         ids_to_consume: list[int | str] = []
         for row in pending:
             direction = str(row.get("direction", "flat")).lower()
@@ -406,24 +453,28 @@ class TradingOrchestrator:
             score = float(row.get("score", 0.0) or 0.0)
             confidence = float(row.get("confidence", 0.5) or 0.5)
             source = str(row.get("source", "website"))
-            signals.append(
-                ModelSignal(
-                    name=f"external:{source}",
-                    symbol=symbol,
-                    direction=direction,
-                    score=score,
-                    confidence=confidence,
-                    metadata={
-                        "source": source,
-                        "reasoning": row.get("reasoning", ""),
-                        "external_signal_id": row.get("id") or row.get("_local_id"),
-                    },
-                )
+            latest_by_source[source] = ModelSignal(
+                name=f"external:{source}",
+                symbol=symbol,
+                direction=direction,
+                score=score,
+                confidence=confidence,
+                metadata={
+                    "source": source,
+                    "reasoning": row.get("reasoning", ""),
+                    "external_signal_id": row.get("id") or row.get("_local_id"),
+                },
             )
             signal_id = row.get("id") or row.get("_local_id")
             if signal_id is not None:
                 ids_to_consume.append(signal_id)
-        logger.info("Loaded %d pending external signal(s) for %s", len(signals), symbol)
+        signals = list(latest_by_source.values())
+        logger.info(
+            "Loaded %d pending external signal(s) for %s from %d source(s)",
+            len(pending),
+            symbol,
+            len(signals),
+        )
         return signals, ids_to_consume
 
     def _mark_external_signals_consumed(self, signal_ids: list[int | str]) -> None:
@@ -447,10 +498,19 @@ class TradingOrchestrator:
         order_response: dict | None,
         decision_memory_summary: str = "",
         decision_memory_assessment: dict[str, Any] | None = None,
+        exit_response: dict | None = None,
+        exited_quantity: float = 0.0,
     ) -> None:
         """Write a detailed, human-readable journal entry for the website."""
         traded = order_response is not None
-        if traded:
+        exited = exit_response is not None
+        if exited:
+            side = "long" if exited_quantity > 0 else "short"
+            headline = (
+                f"Closed {side} {symbol} ({abs(exited_quantity):g} shares): "
+                f"ensemble turned {decision.direction}"
+            )
+        elif traded:
             headline = (
                 f"{'Bought' if decision.direction == 'long' else 'Sold'} "
                 f"{risk_plan.quantity} {symbol} @ ${risk_plan.entry_price:.2f}"
@@ -503,7 +563,12 @@ class TradingOrchestrator:
                     lines.append(f"  {line}" if line else "")
             lines.append("")
 
-        if traded:
+        if exited:
+            lines.append(
+                f"Position closed: {abs(exited_quantity):g} shares at about ${risk_plan.entry_price:.2f} "
+                f"(order {exit_response.get('id')}, status {exit_response.get('status')})"
+            )
+        elif traded:
             lines.append(f"Order placed: {risk_plan.direction} {risk_plan.quantity} shares")
             lines.append(f"  Entry: ${risk_plan.entry_price:.2f} | Stop: ${risk_plan.stop_loss:.2f} | Target: ${risk_plan.take_profit:.2f}")
             lines.append(f"  Risk: ${risk_plan.risk_amount:.2f} | Notional: ${risk_plan.notional:.2f}")
@@ -522,7 +587,7 @@ class TradingOrchestrator:
             lines.append(f"  {name}: {weight:.1%}")
 
         body = "\n".join(lines)
-        event_type = "trade_executed" if traded else "trade_skipped"
+        event_type = "position_closed" if exited else "trade_executed" if traded else "trade_skipped"
 
         self.repository.log_journal_entry(
             {
@@ -561,9 +626,141 @@ class TradingOrchestrator:
         distinct_days = {
             str(item.get("created_at", ""))[:10]
             for item in paper_trades
-            if item.get("status") in {"submitted", "simulated", "filled"}
+            if self._normalise_order_status(item.get("status")) in _PLACED_ORDER_STATUSES
         }
         return len({day for day in distinct_days if day}) >= self.settings.paper_days_required
+
+    @staticmethod
+    def _normalise_order_status(status: Any) -> str:
+        """'OrderStatus.ACCEPTED' (how older rows were stored) and 'accepted' both become 'accepted'."""
+        return str(status or "").strip().lower().rsplit(".", 1)[-1]
+
+    # ------------------------------------------------------------------
+    # Order gating
+    # ------------------------------------------------------------------
+
+    def _kill_switch_active(self) -> bool:
+        """True if either the KILL_SWITCH env setting or the runtime control is on.
+
+        The runtime control lives in the repository so it can be flipped from
+        the API while the worker is running; the env setting needs a restart.
+        """
+        if self.settings.kill_switch:
+            return True
+        try:
+            controls = self.repository.read_runtime_state("controls")
+        except Exception as exc:
+            logger.error("Could not read runtime controls; treating kill switch as ON: %s", exc)
+            return True
+        return bool((controls or {}).get("kill_switch"))
+
+    def _market_open(self) -> bool:
+        try:
+            return bool(self.broker.is_market_open())
+        except Exception as exc:
+            logger.warning("Market clock unavailable; treating the market as closed: %s", exc)
+            return False
+
+    def _open_order_symbols(self) -> set[str] | None:
+        """Symbols with working orders, or None when the broker could not say."""
+        try:
+            return {str(item).upper() for item in self.broker.open_order_symbols()}
+        except Exception as exc:
+            logger.warning("Could not list open orders: %s", exc)
+            return None
+
+    def _reconcile_pending_entries(
+        self,
+        open_positions: Dict[str, float],
+        open_order_symbols: set[str] | None,
+    ) -> None:
+        """Forget submitted entries that have since filled, been cancelled or been rejected."""
+        if open_order_symbols is None:
+            return  # unknown: keep counting them rather than under-count exposure
+        for pending_symbol in list(self._pending_entries):
+            if pending_symbol in open_positions or pending_symbol not in open_order_symbols:
+                self._pending_entries.pop(pending_symbol, None)
+
+    @staticmethod
+    def _bar_key(history: pd.DataFrame) -> str:
+        """Compact id of the latest bar, e.g. '20240109' or '202401091530'."""
+        stamp = pd.Timestamp(history.index[-1])
+        if stamp == stamp.normalize():
+            return stamp.strftime("%Y%m%d")
+        return stamp.strftime("%Y%m%d%H%M")
+
+    def _entry_blockers(
+        self,
+        symbol: str,
+        bar_key: str,
+        open_positions: Dict[str, float],
+        open_order_symbols: set[str] | None,
+        market_open: bool,
+    ) -> list[str]:
+        """Reasons a new entry must not be sent right now, independent of signal quality."""
+        blockers: list[str] = []
+        if self.settings.trade_only_when_market_open and not market_open:
+            blockers.append("Market is closed; entries are only sent during the session")
+        if float(open_positions.get(symbol, 0.0)) != 0.0:
+            blockers.append(f"Already holding a position in {symbol}")
+        if open_order_symbols is None:
+            blockers.append("Could not confirm open orders with the broker")
+        elif symbol.upper() in open_order_symbols:
+            blockers.append(f"An open order for {symbol} is still working")
+        if symbol in self._pending_entries:
+            blockers.append(f"An entry for {symbol} is still pending at the broker")
+        entry_guard = self.repository.read_runtime_state("entry_guard") or {}
+        if entry_guard.get(symbol) == bar_key:
+            blockers.append(f"An entry for {symbol} was already placed on this bar")
+        return blockers
+
+    def _exit_position(
+        self,
+        symbol: str,
+        position_qty: float,
+        decision,
+        latest_price: float,
+    ) -> Dict[str, object]:
+        """Close an open position because the ensemble now points the other way."""
+        side = "long" if position_qty > 0 else "short"
+        try:
+            exit_response = self.broker.close_position(symbol)
+        except Exception as exc:
+            # The bracket legs may already be cancelled at this point, which
+            # would leave the position with no stop. Make that impossible to miss.
+            self.repository.log_learning_event(
+                {
+                    "created_at": utc_now_iso(),
+                    "event_type": "exit_failed",
+                    "message": (
+                        f"Failed to close {side} {symbol}: {exc}. "
+                        "Check that the position still has protective orders."
+                    ),
+                    "payload": {"symbol": symbol, "quantity": position_qty},
+                }
+            )
+            raise
+        self.repository.log_trade(
+            {
+                "created_at": utc_now_iso(),
+                "symbol": symbol,
+                "direction": side,
+                "quantity": int(abs(position_qty)),
+                "notional": round(abs(position_qty) * latest_price, 2),
+                "broker_order_id": exit_response.get("id"),
+                "status": "exit_submitted",
+                "strategy": decision.selected_strategy,
+                "payload": {
+                    "action": "exit",
+                    "reason": "opposing_signal",
+                    "reference_price": latest_price,
+                    "broker_status": exit_response.get("status"),
+                    "decision": decision.model_dump(),
+                },
+            }
+        )
+        logger.info("Closed %s %s position: ensemble turned %s", side, symbol, decision.direction)
+        return exit_response
 
     def _backtest_metrics_for_symbol(
         self,
@@ -632,7 +829,7 @@ class TradingOrchestrator:
         )
 
     def run_cycle_for_symbol(self, symbol: str) -> Dict[str, object]:
-        if self.settings.kill_switch:
+        if self._kill_switch_active():
             logger.warning("Kill switch enabled — aborting cycle for %s before any work is done", symbol)
             raise RuntimeError(f"Kill switch enabled; skipping {symbol}")
         with self._model_lock:
@@ -671,7 +868,25 @@ class TradingOrchestrator:
         equity = self.broker.account_equity()
         daily_pnl = self.broker.day_pnl()
         open_positions = self.broker.list_open_positions()
-        current_open_notional = self._estimate_open_notional(open_positions, latest_prices={symbol: latest_price})
+        open_order_symbols = self._open_order_symbols()
+        self._reconcile_pending_entries(open_positions, open_order_symbols)
+        market_open = self._market_open()
+        bar_key = self._bar_key(history)
+        # Entries that are submitted but not yet filled are real exposure: count
+        # them against the heat cap and the position limit.
+        pending_entries = {
+            pending_symbol: item
+            for pending_symbol, item in self._pending_entries.items()
+            if pending_symbol not in open_positions
+        }
+        pending_notional = sum(float(item.get("notional", 0.0)) for item in pending_entries.values())
+        risk_positions = {
+            **{pending_symbol: float(item.get("quantity", 0.0)) for pending_symbol, item in pending_entries.items()},
+            **open_positions,
+        }
+        current_open_notional = (
+            self._estimate_open_notional(open_positions, latest_prices={symbol: latest_price}) + pending_notional
+        )
         current_portfolio_heat = (current_open_notional / equity) if equity > 0 else 0.0
         live_state = self._portfolio_state_snapshot(symbol, equity, open_positions)
 
@@ -697,12 +912,20 @@ class TradingOrchestrator:
             if not dsi_signals:
                 logger.warning("DSI returned no signals for %s — nhits/tft/lightgbm will be flat (zero confidence)", symbol)
 
-        # Extract individual signals (or create flat fallbacks)
-        nhits_signal = next((s for s in dsi_signals if s.name == "nhits"), ModelSignal(name="nhits", symbol=symbol))
-        tft_signal = next((s for s in dsi_signals if s.name == "tft"), ModelSignal(name="tft", symbol=symbol))
-        lightgbm_signal = next((s for s in dsi_signals if s.name == "lightgbm"), ModelSignal(name="lightgbm", symbol=symbol))
+        # Extract individual signals. A model that returned nothing gets a flat
+        # placeholder marked "unavailable" so it is visible in the logs but is
+        # never scored as if it had made a prediction.
+        def _dsi_signal(name: str) -> ModelSignal:
+            return next(
+                (s for s in dsi_signals if s.name == name),
+                ModelSignal(name=name, symbol=symbol, metadata={"unavailable": True}),
+            )
 
-        expected_dsi_models = {"nhits", "tft", "lightgbm"}
+        nhits_signal = _dsi_signal("nhits")
+        tft_signal = _dsi_signal("tft")
+        lightgbm_signal = _dsi_signal("lightgbm")
+
+        expected_dsi_models = set(_DSI_MODELS)
         received_dsi_models = {s.name for s in dsi_signals}
         missing = expected_dsi_models - received_dsi_models if self.dsi_client.configured else set()
         dsi_status.update(
@@ -730,13 +953,13 @@ class TradingOrchestrator:
         observation = self._build_live_rl_observation(history_frame, live_state)
         rl_signal = self._combine_rl_agents(symbol, observation, models=models, regime=market_regime)
 
-        model_signals = [
-            nhits_signal,
-            lightgbm_signal,
-            tft_signal,
-            finbert_signal,
-            rl_signal,
-        ]
+        # With DSI configured, missing forecasts keep their (flat) ensemble slots:
+        # that dilutes the score, so the agent trades less when its main
+        # forecasters are down. Without DSI configured those models do not
+        # exist and get no slot at all.
+        model_signals = [finbert_signal, rl_signal]
+        if self.dsi_client.configured:
+            model_signals = [nhits_signal, lightgbm_signal, tft_signal, *model_signals]
         if itransformer_signal is not None:
             model_signals.append(itransformer_signal)
 
@@ -749,6 +972,15 @@ class TradingOrchestrator:
             selected_strategy=selected_strategy,
             regime=market_regime,
         )
+        if missing:
+            decision = decision.model_copy(
+                update={
+                    "risk_flags": [
+                        *decision.risk_flags,
+                        f"DSI forecasts unavailable: {', '.join(sorted(missing))}",
+                    ]
+                }
+            )
         decision_memory_assessment = {"samples": 0, "confidence_multiplier": 1.0, "notes": []}
         if self.settings.decision_memory_enabled:
             try:
@@ -769,10 +1001,19 @@ class TradingOrchestrator:
             ),
             equity=equity,
             current_daily_pnl=daily_pnl,
-            open_positions=open_positions,
+            open_positions=risk_positions,
             current_open_notional=current_open_notional,
             peak_equity=live_state.get("max_equity"),
         )
+        risk_plan.metadata["client_order_id"] = f"agent-{symbol}-{bar_key}"
+        if decision.direction != "flat":
+            entry_blockers = self._entry_blockers(
+                symbol, bar_key, open_positions, open_order_symbols, market_open
+            )
+            if entry_blockers:
+                risk_plan = risk_plan.model_copy(
+                    update={"approved": False, "reasons": [*entry_blockers, *risk_plan.reasons]}
+                )
 
         self._log_prediction(
             symbol,
@@ -801,9 +1042,31 @@ class TradingOrchestrator:
             },
         )
 
+        # Exit first: a held position the ensemble now confidently opposes.
+        position_qty = float(open_positions.get(symbol, 0.0))
+        opposes_position = (position_qty > 0 and decision.direction == "short") or (
+            position_qty < 0 and decision.direction == "long"
+        )
+        exit_response: Dict[str, object] | None = None
+        if (
+            opposes_position
+            and self.settings.exit_on_opposing_signal
+            and (market_open or not self.settings.trade_only_when_market_open)
+            and not self._kill_switch_active()
+        ):
+            exit_response = self._exit_position(symbol, position_qty, decision, latest_price)
+
         order_response: Dict[str, object] | None = None
-        if risk_plan.approved and self._can_place_order():
+        # The kill switch is re-read here because it can be flipped mid-cycle.
+        if risk_plan.approved and self._can_place_order() and not self._kill_switch_active():
             order_response = self.broker.place_bracket_order(risk_plan)
+            self._pending_entries[symbol] = {
+                "quantity": float(risk_plan.quantity),
+                "notional": float(risk_plan.notional),
+            }
+            entry_guard = dict(self.repository.read_runtime_state("entry_guard") or {})
+            entry_guard[symbol] = bar_key
+            self.repository.write_runtime_state("entry_guard", entry_guard)
             self.repository.log_trade(
                 {
                     "created_at": utc_now_iso(),
@@ -850,6 +1113,8 @@ class TradingOrchestrator:
             order_response=order_response,
             decision_memory_summary=decision_memory_summary,
             decision_memory_assessment=decision_memory_assessment,
+            exit_response=exit_response,
+            exited_quantity=position_qty,
         )
         if self.settings.decision_memory_enabled:
             try:
@@ -874,6 +1139,7 @@ class TradingOrchestrator:
             "account_equity": equity,
             "day_pnl": daily_pnl,
             "open_positions": open_positions,
+            "market_open": market_open,
             "current_portfolio_heat": current_portfolio_heat,
             "current_strategy": decision.selected_strategy,
             "most_influential_model": decision.most_influential_model,
@@ -893,6 +1159,7 @@ class TradingOrchestrator:
             "decision": decision.model_dump(),
             "risk_plan": risk_plan.model_dump(),
             "order_response": order_response,
+            "exit_response": exit_response,
             "status_snapshot": status_snapshot,
         }
 
@@ -901,9 +1168,9 @@ class TradingOrchestrator:
         results = []
         last_error = None
         for symbol in symbols:
-            if self.settings.kill_switch:
-                logger.warning("Kill switch enabled — halting remaining cycle for %s", symbol)
-                last_error = "Kill switch enabled mid-cycle"
+            if self._kill_switch_active():
+                logger.warning("Kill switch enabled — halting cycle before %s", symbol)
+                last_error = "Kill switch enabled; cycle halted"
                 break
             try:
                 logger.info("Running cycle for %s", symbol)
@@ -952,9 +1219,16 @@ class TradingOrchestrator:
         if agent is None:
             return None
 
+        # Score only the most recent bars. retrain() keeps exactly this window
+        # out of the candidate's training data, so for the candidate this is an
+        # out-of-sample test rather than a replay of what it was fitted on.
+        closes = rl_frame["close"].astype(float).to_numpy()
+        holdout_bars = max(0, int(self.settings.backtest_test_window_bars))
+        first_idx = max(0, len(rl_frame) - 1 - holdout_bars) if holdout_bars else 0
+
         returns: list[float] = []
         accuracy: list[float] = []
-        for idx in range(len(rl_frame) - 1):
+        for idx in range(first_idx, len(rl_frame) - 1):
             row = rl_frame.iloc[idx]
             observation = row[feature_columns].astype(float).to_numpy(dtype=np.float32)
             observation = np.concatenate(
@@ -964,7 +1238,11 @@ class TradingOrchestrator:
                 ]
             ).astype(np.float32)
             signal = agent.predict(observation, symbol=symbol)
-            realized_return = float(rl_frame.iloc[idx + 1].get("forward_return_1", 0.0) or 0.0)
+            # The return earned by acting on bar idx: close[idx] -> close[idx + 1].
+            # Computed from prices because live history carries no target columns.
+            if closes[idx] <= 0:
+                continue
+            realized_return = float(closes[idx + 1] / closes[idx] - 1.0)
             direction_multiplier = self._signal_direction_multiplier(signal.direction)
             signal_return = direction_multiplier * realized_return
             if direction_multiplier == 0.0:
@@ -1056,7 +1334,11 @@ class TradingOrchestrator:
         with self._model_lock:
             old_bundle = self.models
         old_metrics = self._evaluate_bundle(old_bundle, symbols_list)
-        new_models = self.model_trainer.bootstrap_all(symbols=symbols, persist=False)
+        new_models = self.model_trainer.bootstrap_all(
+            symbols=symbols_list,
+            persist=False,
+            holdout_bars=max(0, int(self.settings.backtest_test_window_bars)),
+        )
         new_metrics = self._evaluate_bundle(new_models, symbols_list)
         autopromotion_enabled = bool(self.settings.allow_model_autopromotion)
         meets_thresholds = self._bundle_meets_promotion_thresholds(new_metrics)
