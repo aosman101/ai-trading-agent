@@ -39,6 +39,30 @@ def main() -> None:
         replace_existing=True,
     )
 
+    daily_goal = settings.agent_daily_goal.strip()
+    if daily_goal:
+        from app.agent.core import GeneralAgent
+
+        # Shares the worker's orchestrator, so the agent never loads a second
+        # copy of the models and its cycles queue behind the scheduled ones.
+        agent = GeneralAgent(settings=settings, orchestrator=orchestrator)
+
+        def _run_daily_goal() -> None:
+            task = agent.run(daily_goal, source="schedule")
+            logger.info("Daily agent task %s finished: %s", task["id"], task["status"])
+
+        scheduler.add_job(
+            _run_daily_goal,
+            trigger="cron",
+            hour=settings.agent_daily_goal_hour,
+            minute=0,
+            id="agent-daily-goal",
+            max_instances=1,
+            coalesce=True,
+            replace_existing=True,
+        )
+        logger.info("General agent will run its daily goal at %02d:00", settings.agent_daily_goal_hour)
+
     def _shutdown(signum: int, frame: object) -> None:
         sig_name = signal.Signals(signum).name
         logger.info("Received %s — shutting down gracefully", sig_name)

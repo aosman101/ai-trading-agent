@@ -106,6 +106,38 @@ class Settings(BaseSettings):
     hf_device: str = "cpu"
     model_hmac_secret: str = ""
 
+    # --- General agent (app/agent) ---
+    # Leave ANTHROPIC_API_KEY blank to use the SDK's own credential lookup
+    # (environment variables or an `ant auth login` profile).
+    anthropic_api_key: str = ""
+    agent_model: str = "claude-opus-5-5"
+    agent_effort: str = "high"
+    # Runaway guards, not targets: one task ends after this many model turns.
+    agent_max_turns: int = 60
+    agent_max_tokens: int = 32_000
+    agent_web_tools: bool = True
+    # Retry a request the model's safety classifiers declined on Anthropic's
+    # recommended fallback model.
+    agent_refusal_fallback: bool = True
+    # standard: drafts and paper trading run unasked; anything public, live or
+    #           hard to undo waits in the owner inbox.
+    # strict:   every change outside this machine waits in the owner inbox.
+    agent_approval_mode: str = "standard"
+    # Tool names the owner has pre-approved, comma separated.
+    agent_auto_approve: str = ""
+    agent_workspace_dir: str = "artifacts/agent_workspace"
+    # A standing goal the worker runs once a day. Blank switches it off.
+    agent_daily_goal: str = ""
+    agent_daily_goal_hour: int = 7
+
+    shopify_store_domain: str = ""
+    # Either a long-lived Admin API token, or a Dev Dashboard app's client id
+    # and secret (exchanged for 24-hour tokens automatically).
+    shopify_admin_token: str = ""
+    shopify_client_id: str = ""
+    shopify_client_secret: str = ""
+    shopify_api_version: str = "2026-10"
+
     model_performance_window: int = 100
     strategy_performance_window: int = 60
     paper_days_required: int = 30
@@ -131,6 +163,43 @@ class Settings(BaseSettings):
         if value not in allowed:
             raise ValueError(f"bar_interval must be one of {sorted(allowed)}")
         return value
+
+    @field_validator("agent_approval_mode")
+    @classmethod
+    def validate_agent_approval_mode(cls, value: str) -> str:
+        allowed = {"standard", "strict"}
+        value = value.lower().strip()
+        if value not in allowed:
+            raise ValueError(f"agent_approval_mode must be one of {sorted(allowed)}")
+        return value
+
+    @field_validator("agent_effort")
+    @classmethod
+    def validate_agent_effort(cls, value: str) -> str:
+        allowed = {"low", "medium", "high", "xhigh", "max"}
+        value = value.lower().strip()
+        if value not in allowed:
+            raise ValueError(f"agent_effort must be one of {sorted(allowed)}")
+        return value
+
+    @property
+    def agent_auto_approved_tools(self) -> frozenset[str]:
+        return frozenset(token.strip() for token in self.agent_auto_approve.split(",") if token.strip())
+
+    @property
+    def agent_workspace_path(self) -> Path:
+        path = Path(self.agent_workspace_dir)
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def shopify_configured(self) -> bool:
+        if not self.shopify_store_domain.strip():
+            return False
+        return bool(
+            self.shopify_admin_token.strip()
+            or (self.shopify_client_id.strip() and self.shopify_client_secret.strip())
+        )
 
     @property
     def symbols(self) -> List[str]:

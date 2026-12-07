@@ -1,8 +1,15 @@
 from __future__ import annotations
 
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator
+
+try:  # POSIX only; on Windows cycles are not serialised across processes.
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 import numpy as np
 import pandas as pd
@@ -27,6 +34,7 @@ from app.strategies.trend_following import TrendFollowingStrategy
 from app.training.retrainer import ModelBundle, ModelTrainer
 from app.types import ModelSignal, StrategySignal
 from app.utils.logging import get_logger
+from app.utils.regime import classify_market_regime
 from app.utils.time import utc_now_iso
 
 logger = get_logger(__name__)
@@ -224,38 +232,7 @@ class TradingOrchestrator:
         return {"long": 1.0, "short": -1.0, "flat": 0.0}.get(direction, 0.0)
 
     def _market_regime(self, history: pd.DataFrame) -> str:
-        if history.empty:
-            return "range_low_vol"
-
-        latest = history.iloc[-1]
-        recent = history.tail(60)
-
-        trend_strength = float(latest.get("trend_strength", 0.0) or 0.0)
-        close_price = float(latest.get("close", 0.0) or 0.0)
-        ema_50 = float(latest.get("ema_50", close_price) or close_price or 1.0)
-        current_vol = float(latest.get("realized_vol_20", 0.0) or 0.0)
-        current_width = float(latest.get("bb_width", 0.0) or 0.0)
-
-        vol_clean = recent.get("realized_vol_20")
-        vol_clean = vol_clean.dropna() if vol_clean is not None else None
-        width_clean = recent.get("bb_width")
-        width_clean = width_clean.dropna() if width_clean is not None else None
-        vol_baseline = float(vol_clean.median()) if vol_clean is not None and not vol_clean.empty else max(current_vol, 1e-6)
-        width_baseline = float(width_clean.median()) if width_clean is not None and not width_clean.empty else max(current_width, 1e-6)
-
-        if trend_strength >= 0.02 and close_price >= ema_50:
-            trend_label = "bull_trend"
-        elif trend_strength <= -0.02 and close_price <= ema_50:
-            trend_label = "bear_trend"
-        else:
-            trend_label = "range"
-
-        is_high_vol = (
-            current_vol > max(vol_baseline * 1.1, vol_baseline + 1e-6)
-            or current_width > max(width_baseline * 1.1, width_baseline + 1e-6)
-        )
-        vol_label = "high_vol" if is_high_vol else "low_vol"
-        return f"{trend_label}_{vol_label}"
+        return classify_market_regime(history)
 
     def _refresh_model_performance(self, symbol: str, history_frame: pd.DataFrame) -> None:
         recent_predictions = self.repository.recent_predictions(
@@ -1217,7 +1194,30 @@ class TradingOrchestrator:
         if changed:
             logger.info("Reconciled %d trade record(s) with the broker", len(changed))
 
+    @contextmanager
+    def _cycle_lock(self) -> Iterator[None]:
+        """Let one trading cycle run at a time, across threads and processes.
+
+        The worker is no longer the only caller: the general agent can start a
+        cycle from the API process or the command line. Two cycles at once
+        could each see no position in a symbol and both enter it.
+        """
+        lock_path = Path(self.settings.data_dir) / ".trade_cycle.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a", encoding="utf-8") as handle:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+
     def run_cycle(self, symbols: Iterable[str] | None = None) -> list[Dict[str, object]]:
+        with self._cycle_lock():
+            return self._run_cycle(symbols)
+
+    def _run_cycle(self, symbols: Iterable[str] | None = None) -> list[Dict[str, object]]:
         symbols = list(symbols or self.settings.symbols)
         results = []
         last_error = None
