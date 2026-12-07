@@ -1,0 +1,17 @@
+# Lightweight set for running the test suite. The heavy model stack
+# (torch, transformers, stable-baselines3, neuralforecast) is imported lazily
+# and is not needed for tests; install requirements.txt to train or trade.
+fastapi>=0.111,<0.116
+uvicorn[standard]>=0.30,<0.33
+pydantic>=2.7,<3.0
+pydantic-settings>=2.3,<3.0
+pandas>=2.2,<3.0
+numpy>=1.26,<3.0
+joblib>=1.3,<2.0
+httpx>=0.27,<0.29
+apscheduler>=3.10,<4.0
+alpaca-py>=0.30,<1.0
+feedparser>=6.0,<7.0
+gymnasium>=0.29,<1.1
+yfinance>=0.2.40,<0.3
+pytest>=8.0

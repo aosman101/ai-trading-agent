@@ -47,8 +47,11 @@ Five rule-based strategies compete via live backtest performance: **Momentum**, 
 - ATR-based stops combined with DSI TFT interval width (or stop/target fallback).
 - Defaults: 1% risk/trade, 3% daily loss limit, 10% portfolio heat, capped open positions.
 - Drawdown- and regime-based weight scaling.
-- Bracket orders (stop + target) on every fill.
-- `KILL_SWITCH=true` halts trading instantly.
+- Bracket orders (stop + target) on every entry, good-till-cancelled so the stop survives overnight.
+- One position per symbol: no new entry while a position or working order exists, and at most one entry per symbol per bar.
+- Orders are only sent while the exchange is open (`TRADE_ONLY_WHEN_MARKET_OPEN`).
+- A held position is closed when the ensemble confidently flips against it (`EXIT_ON_OPPOSING_SIGNAL`).
+- Kill switch: `POST /api/kill-switch` (or the dashboard button) stops new orders from the next cycle with no restart. `KILL_SWITCH=true` in `.env` does the same but needs a restart.
 
 ## Quick Start
 
@@ -70,6 +73,13 @@ uvicorn app.api.server:app --host 0.0.0.0 --port 8000    # API + dashboard
 
 Docker: `docker-compose up --build`.
 
+Tests (no GPU or model downloads needed):
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
 ## Configuration
 
 Key `.env` settings (see [`.env.example`](.env.example) for all):
@@ -82,8 +92,11 @@ KILL_SWITCH=false
 API_BEARER_TOKEN=...          # required outside dev
 MODEL_HMAC_SECRET=...         # required outside dev
 CORS_ALLOWED_ORIGINS=...
+TRADE_ONLY_WHEN_MARKET_OPEN=true
+EXIT_ON_OPPOSING_SIGNAL=true
 MAX_RISK_PER_TRADE=0.01
 MAX_DAILY_LOSS_PCT=0.03
+MAX_PORTFOLIO_HEAT=0.10       # cap on total open notional as a fraction of equity
 WORKER_POLL_MINUTES=60
 UNIVERSE=AAPL,MSFT,NVDA,SPY,QQQ
 DECISION_MEMORY_ENABLED=true
@@ -102,6 +115,7 @@ DSI_PASSWORD=...
 | `GET` | `/api/model-weights`, `/api/learning` | Ensemble weights + learning events |
 | `GET` | `/api/signals`, `/api/journal` | External signals + trading journal |
 | `POST` | `/api/signals` | Submit an external signal |
+| `GET` / `POST` | `/api/kill-switch` | Read or set the runtime kill switch (`{"enabled": true, "reason": "..."}`) |
 
 ## Project Structure
 
@@ -131,8 +145,10 @@ tests/  scripts/  docs/  Dockerfile  docker-compose.yml
 5. Combine via weighted-agreement scoring, then run adversarial review for agreement, strategy, and regime conflicts.
 6. Resolve prior decision-memory entries once enough future bars exist, then assess whether similar setups helped or hurt alpha.
 7. Convert the result into a five-tier rating and risk flags before sizing.
-8. Size with ATR + TFT interval (or DSI stop/target fallback); submit Alpaca bracket orders.
-9. Log to Supabase (JSONL fallback); retrain local models nightly.
+8. Size with ATR + TFT interval (or DSI stop/target fallback).
+9. Gate the order: market open, no existing position or working order in the symbol, no earlier entry on this bar, kill switch off. Close the position instead if the ensemble has flipped against it.
+10. Submit an Alpaca GTC bracket order with an idempotent client order id.
+11. Log to Supabase (JSONL fallback); retrain local models nightly, scoring candidates on a held-out window of recent bars.
 
 ## Safety
 
