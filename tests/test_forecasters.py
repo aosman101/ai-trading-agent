@@ -12,7 +12,6 @@ if "neuralforecast" not in sys.modules:
     neuralforecast = ModuleType("neuralforecast")
     neuralforecast.NeuralForecast = object
     models = ModuleType("neuralforecast.models")
-    models.NHITS = object
     models.iTransformer = object
     neuralforecast.models = models
     sys.modules["neuralforecast"] = neuralforecast
@@ -24,7 +23,6 @@ if "yfinance" not in sys.modules:
     sys.modules["yfinance"] = MagicMock()
 
 from app.models.itransformer_model import ITransformerForecaster
-from app.models.nhits_forecaster import NHITSForecaster
 
 
 class RecordingForecastModel:
@@ -46,24 +44,6 @@ def _forecast_frame() -> pd.DataFrame:
             "close": [100.0, 101.0, 102.0, 103.0],
         }
     )
-
-
-def test_nhits_predict_latest_uses_latest_frame_context():
-    forecaster = NHITSForecaster.__new__(NHITSForecaster)
-    forecast_rows = pd.DataFrame(
-        {
-            "unique_id": ["AAPL", "AAPL"],
-            "ds": pd.bdate_range("2024-01-08", periods=2),
-            "NHITS": [104.0, 105.0],
-        }
-    )
-    forecaster.model = RecordingForecastModel(forecast_rows)
-
-    signal = NHITSForecaster.predict_latest(forecaster, _forecast_frame(), "AAPL")
-
-    assert forecaster.model.last_df is not None
-    assert signal.symbol == "AAPL"
-    assert signal.direction == "long"
 
 
 def test_itransformer_predict_latest_uses_latest_frame_context():

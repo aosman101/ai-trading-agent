@@ -123,7 +123,7 @@ DSI_PASSWORD=...
 app/
 ├── api/          # FastAPI server + dashboard
 ├── backtesting/  # Walk-forward backtester
-├── data/         # Market, news, macro, DSI client
+├── data/         # Market, news, DSI client
 ├── db/           # Supabase + JSONL fallback
 ├── ensemble/     # Weighted decision engine
 ├── execution/    # Alpaca broker

@@ -4,7 +4,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import List
 
-from pydantic import field_validator
+from pydantic import AliasChoices, Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -43,13 +43,14 @@ class Settings(BaseSettings):
     market_data_cache_seconds: int = 600
     paper_equity_fallback: float = 100_000.0
 
+    # Local iTransformer forecaster. The old N_HITS_* env names still work.
     forecast_horizon: int = 12
-    n_hits_input_size: int = 120
-    n_hits_max_steps: int = 400
-    tft_encoder_length: int = 120
-    tft_prediction_length: int = 12
-    tft_max_epochs: int = 10
-    lightgbm_horizon: int = 5
+    forecast_input_size: int = Field(
+        default=120, validation_alias=AliasChoices("forecast_input_size", "n_hits_input_size")
+    )
+    forecast_max_steps: int = Field(
+        default=400, validation_alias=AliasChoices("forecast_max_steps", "n_hits_max_steps")
+    )
 
     min_confidence_to_trade: float = 0.55
     min_active_model_signals: int = 2
@@ -86,7 +87,6 @@ class Settings(BaseSettings):
     supabase_key: str = ""
 
     alpha_vantage_api_key: str = ""
-    fred_api_key: str = ""
     reddit_client_id: str = ""
     reddit_client_secret: str = ""
     reddit_user_agent: str = "trade-agent"

@@ -27,7 +27,6 @@ Fill in:
 Optional but useful:
 
 - `ALPHA_VANTAGE_API_KEY` for news sentiment feed
-- `FRED_API_KEY` for macro indicators
 - `REDDIT_CLIENT_ID`, `REDDIT_CLIENT_SECRET`, `REDDIT_USER_AGENT` for Reddit sentiment
 - `DSI_BASE_URL`, `DSI_EMAIL`, `DSI_PASSWORD` if you want remote NHITS/TFT/LightGBM forecasts
 

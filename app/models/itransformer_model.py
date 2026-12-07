@@ -31,8 +31,8 @@ class ITransformerForecaster:
         train_df = MarketDataService.to_neuralforecast_frame(frame)
         base_model = self._iTransformer(
             h=self.settings.forecast_horizon,
-            input_size=self.settings.n_hits_input_size,
-            max_steps=self.settings.n_hits_max_steps,
+            input_size=self.settings.forecast_input_size,
+            max_steps=self.settings.forecast_max_steps,
             learning_rate=1e-3,
             scaler_type="robust",
             random_seed=42,

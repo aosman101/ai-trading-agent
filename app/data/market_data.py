@@ -277,16 +277,6 @@ class MarketDataService:
         ].dropna()
 
     @staticmethod
-    def to_tft_frame(df: pd.DataFrame) -> pd.DataFrame:
-        frame = df.copy()
-        if "ds" not in frame.columns:
-            frame = frame.reset_index(names="ds")
-        frame = frame.rename(columns={"symbol": "unique_id", "close": "y"})
-        frame = frame.sort_values(["unique_id", "ds"]).reset_index(drop=True)
-        frame["time_idx"] = frame.groupby("unique_id").cumcount()
-        return frame
-
-    @staticmethod
     def feature_columns(df: pd.DataFrame) -> list[str]:
         excluded = {
             "symbol",
