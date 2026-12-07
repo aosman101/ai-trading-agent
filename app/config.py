@@ -29,12 +29,18 @@ class Settings(BaseSettings):
     allow_model_autopromotion: bool = False
     allow_shorting: bool = False
     kill_switch: bool = False
+    # Entries and exits are only sent while the exchange is open. Orders sent
+    # while it is closed queue up unseen and all fill together at the next open.
+    trade_only_when_market_open: bool = True
+    # Close an open position when the ensemble confidently flips against it.
+    exit_on_opposing_signal: bool = True
 
     universe: str = "AAPL,MSFT,NVDA,SPY,QQQ"
     benchmark_symbol: str = "SPY"
     lookback_years: int = 5
     bar_interval: str = "1d"
     worker_poll_minutes: int = 60
+    market_data_cache_seconds: int = 600
     paper_equity_fallback: float = 100_000.0
 
     forecast_horizon: int = 12
