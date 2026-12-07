@@ -63,6 +63,15 @@ def reset_server_settings(monkeypatch):
     monkeypatch.setattr(server.repository, "has_recent_external_signal_idempotency", has_recent_external_signal_idempotency)
     monkeypatch.setattr(server.repository, "recent_journal", lambda limit=50, symbol=None: [])
 
+    # Keep runtime controls in memory so tests never touch artifacts/ on disk.
+    runtime_state: dict = {}
+    monkeypatch.setattr(server.settings, "kill_switch", False)
+    monkeypatch.setattr(server.repository, "read_runtime_state", lambda key: runtime_state.get(key, {}))
+    monkeypatch.setattr(
+        server.repository, "write_runtime_state", lambda key, payload: runtime_state.__setitem__(key, payload)
+    )
+    monkeypatch.setattr(server.repository, "log_learning_event", lambda record: None)
+
 
 class TestSubmitSignal:
     def test_submit_valid_signal(self):
@@ -230,3 +239,50 @@ class TestHealth:
 
         assert response.status_code == 200
         assert response.json()["status"] == "ok"
+
+
+class TestKillSwitch:
+    AUTH = {"Authorization": "Bearer secret-token"}
+
+    def test_engage_and_release_with_token(self, monkeypatch):
+        monkeypatch.setattr(server.settings, "api_bearer_token", "secret-token")
+
+        engaged = client.post("/api/kill-switch", headers=self.AUTH, json={"enabled": True, "reason": "testing"})
+        assert engaged.status_code == 200
+        assert engaged.json()["active"] is True
+        assert engaged.json()["reason"] == "testing"
+        assert client.get("/api/status", headers=self.AUTH).json()["kill_switch"] is True
+
+        released = client.post("/api/kill-switch", headers=self.AUTH, json={"enabled": False})
+        assert released.status_code == 200
+        assert released.json()["active"] is False
+
+    def test_requires_token_when_configured(self, monkeypatch):
+        monkeypatch.setattr(server.settings, "api_bearer_token", "secret-token")
+
+        response = client.post("/api/kill-switch", json={"enabled": True})
+
+        assert response.status_code == 401
+
+    def test_open_dev_server_can_engage_but_not_release(self):
+        engaged = client.post("/api/kill-switch", json={"enabled": True})
+        assert engaged.status_code == 200
+        assert engaged.json()["active"] is True
+
+        released = client.post("/api/kill-switch", json={"enabled": False})
+        assert released.status_code == 403
+        assert client.get("/api/kill-switch").json()["active"] is True
+
+    def test_env_kill_switch_cannot_be_released_at_runtime(self, monkeypatch):
+        monkeypatch.setattr(server.settings, "api_bearer_token", "secret-token")
+        monkeypatch.setattr(server.settings, "kill_switch", True)
+
+        response = client.post("/api/kill-switch", headers=self.AUTH, json={"enabled": False})
+
+        assert response.json() == {
+            "active": True,
+            "env": True,
+            "runtime": False,
+            "reason": None,
+            "updated_at": response.json()["updated_at"],
+        }

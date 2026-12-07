@@ -100,6 +100,7 @@ class Settings(BaseSettings):
 
     finbert_model_name: str = "ProsusAI/finbert"
     hf_device: str = "cpu"
+    model_hmac_secret: str = ""
 
     model_performance_window: int = 100
     strategy_performance_window: int = 60

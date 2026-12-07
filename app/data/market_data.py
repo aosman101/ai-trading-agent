@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Iterable, List
@@ -143,6 +145,8 @@ class MarketFrame:
 class MarketDataService:
     def __init__(self) -> None:
         self.settings = get_settings()
+        self._cache: dict[tuple[str, str, bool], tuple[float, pd.DataFrame]] = {}
+        self._cache_lock = threading.Lock()
 
     def fetch_symbol_history(
         self,
@@ -151,6 +155,37 @@ class MarketDataService:
         end: datetime | None = None,
         interval: str | None = None,
         include_targets: bool = False,
+    ) -> pd.DataFrame:
+        """Return OHLCV history with indicators.
+
+        Default-window requests are cached briefly. One trading cycle asks for
+        the same symbols several times over (the symbol itself, the benchmark
+        for every symbol, a price for each open position), and repeating the
+        multi-year download each time is slow and invites rate limiting.
+        """
+        ttl = float(self.settings.market_data_cache_seconds)
+        cache_key = (symbol.upper(), interval or self.settings.bar_interval, include_targets)
+        cacheable = start is None and end is None and ttl > 0
+        if cacheable:
+            with self._cache_lock:
+                cached = self._cache.get(cache_key)
+            if cached is not None and time.monotonic() - cached[0] < ttl:
+                return cached[1].copy()
+
+        frame = self._download_symbol_history(symbol, start, end, interval, include_targets)
+        if cacheable:
+            with self._cache_lock:
+                self._cache[cache_key] = (time.monotonic(), frame)
+            return frame.copy()
+        return frame
+
+    def _download_symbol_history(
+        self,
+        symbol: str,
+        start: datetime | None,
+        end: datetime | None,
+        interval: str | None,
+        include_targets: bool,
     ) -> pd.DataFrame:
         if end is None:
             end = utc_now().replace(tzinfo=None)

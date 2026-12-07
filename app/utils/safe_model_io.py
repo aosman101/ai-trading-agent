@@ -8,13 +8,29 @@ from typing import Any
 
 import joblib
 
+from app.config import get_settings
 from app.utils.logging import get_logger
 
 logger = get_logger(__name__)
 
 _DEFAULT_SECRET = "ai-trading-agent-default-key"
-_ENVIRONMENT = os.environ.get("ENVIRONMENT", "dev").strip().lower()
-_SECRET_VALUE = os.environ.get("MODEL_HMAC_SECRET", _DEFAULT_SECRET)
+
+
+def _configured(name: str) -> str:
+    """Read a setting from the process environment, then from Settings (.env).
+
+    Values in .env are loaded by Settings but never exported to os.environ, so
+    reading os.environ alone silently ignored a MODEL_HMAC_SECRET (and
+    ENVIRONMENT) that was only set in .env.
+    """
+    value = os.environ.get(name)
+    if value is None:
+        value = getattr(get_settings(), name.lower(), "")
+    return str(value or "").strip()
+
+
+_ENVIRONMENT = (_configured("ENVIRONMENT") or "dev").lower()
+_SECRET_VALUE = _configured("MODEL_HMAC_SECRET") or _DEFAULT_SECRET
 if _ENVIRONMENT != "dev" and _SECRET_VALUE == _DEFAULT_SECRET:
     raise RuntimeError("MODEL_HMAC_SECRET must be set outside dev")
 _SECRET = _SECRET_VALUE.encode()
@@ -50,6 +66,13 @@ def load_model(path: str | Path) -> Any:
                 f"Integrity check failed for {path}. "
                 "The model file may have been tampered with."
             )
+    elif _ENVIRONMENT != "dev":
+        # Loading is unpickling, which runs code from the file. If a missing hash
+        # were tolerated, deleting the .sha256 file would bypass the whole check.
+        raise SecurityError(
+            f"No integrity hash found for {path}. Refusing to load an unverified "
+            "model outside dev; retrain to regenerate it."
+        )
     else:
         logger.warning(
             "No integrity hash found for %s. "
