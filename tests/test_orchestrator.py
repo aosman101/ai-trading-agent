@@ -164,6 +164,10 @@ class FakeRepository:
 class FakeBroker:
     def __init__(self):
         self.orders = []
+        self.closed = []
+        self.positions = {"AAPL": 10.0}
+        self.working_symbols = set()
+        self.market_open = True
 
     def account_equity(self):
         return 110_000.0
@@ -172,11 +176,21 @@ class FakeBroker:
         return 750.0
 
     def list_open_positions(self):
-        return {"AAPL": 10.0}
+        return dict(self.positions)
+
+    def is_market_open(self):
+        return self.market_open
+
+    def open_order_symbols(self):
+        return set(self.working_symbols)
 
     def place_bracket_order(self, trade_plan):
         self.orders.append(trade_plan)
         return {"id": "order-1", "status": "submitted"}
+
+    def close_position(self, symbol):
+        self.closed.append(symbol)
+        return {"id": "close-1", "symbol": symbol, "status": "submitted"}
 
 
 class FakeStrategy:
@@ -290,6 +304,7 @@ def _build_orchestrator() -> TradingOrchestrator:
     orchestrator.broker = FakeBroker()
     orchestrator.rule_strategies = [FakeStrategy("momentum")]
     orchestrator._model_lock = nullcontext()
+    orchestrator._pending_entries = {}
     orchestrator.dsi_client = SimpleNamespace(configured=False)
     orchestrator.models = SimpleNamespace(
         finbert=FakePredictor("finbert", "long", 0.2, 0.6),
@@ -329,8 +344,10 @@ class FakeModelTrainer:
         ]
         return frame.dropna().copy(), feature_columns
 
-    def bootstrap_all(self, symbols=None, *, persist=True):
-        self.bootstrap_calls.append({"symbols": list(symbols or []), "persist": persist})
+    def bootstrap_all(self, symbols=None, *, persist=True, holdout_bars=0):
+        self.bootstrap_calls.append(
+            {"symbols": list(symbols or []), "persist": persist, "holdout_bars": holdout_bars}
+        )
         return self.candidate_bundle
 
     def save(self, bundle):
@@ -339,6 +356,7 @@ class FakeModelTrainer:
 
 def test_run_cycle_for_symbol_uses_live_state_and_updates_runtime_state():
     orchestrator = _build_orchestrator()
+    orchestrator.dsi_client = FakeDSIClient()
 
     result = orchestrator.run_cycle_for_symbol("AAPL")
 
@@ -354,7 +372,8 @@ def test_run_cycle_for_symbol_uses_live_state_and_updates_runtime_state():
     assert orchestrator.repository.runtime_state["model_performance"]["global"]["nhits"]["accuracy"] > 0
     assert result["decision"]["market_regime"] is not None
     assert result["decision"]["weight_scope"] is not None
-    assert orchestrator.broker.orders
+    # AAPL is already held, so the long signal must not add a second position.
+    assert orchestrator.broker.orders == []
 
 
 def test_run_cycle_for_symbol_uses_dsi_signals_when_available():
@@ -400,6 +419,8 @@ def test_orchestrator_continues_when_dsi_unavailable():
     assert fallback_signals["nhits"]["direction"] == "flat"
     assert fallback_signals["tft"]["confidence"] == pytest.approx(0.0)
     assert fallback_signals["lightgbm"]["score"] == pytest.approx(0.0)
+    assert all(signal["metadata"]["unavailable"] for signal in fallback_signals.values())
+    assert "DSI forecasts unavailable: lightgbm, nhits, tft" in result["decision"]["risk_flags"]
 
 
 def test_run_cycle_for_symbol_raises_on_empty_history():
@@ -537,6 +558,7 @@ def test_external_signal_not_consumed_when_cycle_fails():
             raise RuntimeError("broker unavailable")
 
     orchestrator.broker = FailingBroker()
+    orchestrator.broker.positions = {}
 
     with pytest.raises(RuntimeError, match="broker unavailable"):
         orchestrator.run_cycle_for_symbol("AAPL")
@@ -601,7 +623,9 @@ def test_retrain_keeps_incumbent_when_autopromotion_disabled():
 
     orchestrator.retrain(["AAPL"])
 
-    assert trainer.bootstrap_calls == [{"symbols": ["AAPL"], "persist": False}]
+    assert trainer.bootstrap_calls == [
+        {"symbols": ["AAPL"], "persist": False, "holdout_bars": orchestrator.settings.backtest_test_window_bars}
+    ]
     assert trainer.saved_bundles == []
     assert orchestrator.models is old_bundle
     assert orchestrator.repository.learning_events[-1]["event_type"] == "retrain_candidate_ready"
