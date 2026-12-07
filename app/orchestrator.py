@@ -16,6 +16,7 @@ from app.db.supabase_client import TradeRepository
 from app.ensemble.decision_memory import DecisionMemory
 from app.ensemble.decision_engine import EnsembleDecisionEngine
 from app.execution.alpaca_broker import AlpacaBroker
+from app.execution.reconciler import TradeReconciler, normalise_order_status
 from app.risk.risk_manager import RiskManager
 from app.strategies.breakout import BreakoutStrategy
 from app.strategies.mean_reversion import MeanReversionStrategy
@@ -47,6 +48,10 @@ _PLACED_ORDER_STATUSES = frozenset(
     }
 )
 _DSI_MODELS = ("nhits", "tft", "lightgbm")
+_STOP_ORDER_TYPES = frozenset({"stop", "stop_limit", "trailing_stop"})
+# A position with no stop order has no defined risk. For the heat budget it is
+# assumed it could lose this share of its value, and it is reported as unprotected.
+_UNPROTECTED_RISK_FRACTION = 0.10
 
 
 class TradingOrchestrator:
@@ -60,6 +65,7 @@ class TradingOrchestrator:
         self.strategy_selector = StrategySelector()
         self.risk_manager = RiskManager()
         self.broker = AlpacaBroker()
+        self.trade_reconciler = TradeReconciler(self.repository, self.broker)
         self.model_trainer = ModelTrainer()
         self.dsi_client = DSIClient()
         self.models: ModelBundle = self.model_trainer.load_or_bootstrap()
@@ -367,26 +373,48 @@ class TradingOrchestrator:
             "max_equity": max_equity,
         }
 
-    def _estimate_open_notional(
-        self,
-        open_positions: Dict[str, float],
-        latest_prices: Dict[str, float] | None = None,
-    ) -> float:
-        latest_prices = dict(latest_prices or {})
-        total_notional = 0.0
-        for open_symbol, qty in open_positions.items():
-            if qty == 0:
+    def _position_details(self) -> Dict[str, Dict[str, float]]:
+        return {str(symbol).upper(): dict(detail) for symbol, detail in self.broker.position_details().items()}
+
+    def _working_orders(self) -> list[Dict[str, Any]] | None:
+        """Working orders including bracket legs, or None when the broker could not say."""
+        try:
+            return list(self.broker.working_orders())
+        except Exception as exc:
+            logger.warning("Could not list working orders: %s", exc)
+            return None
+
+    @staticmethod
+    def _protective_stops(working_orders: list[Dict[str, Any]] | None) -> Dict[str, float]:
+        stops: Dict[str, float] = {}
+        for order in working_orders or []:
+            if order.get("type") in _STOP_ORDER_TYPES and order.get("stop_price"):
+                stops[str(order.get("symbol", "")).upper()] = float(order["stop_price"])
+        return stops
+
+    @staticmethod
+    def _open_risk(
+        position_details: Dict[str, Dict[str, float]],
+        stops: Dict[str, float],
+    ) -> tuple[float, list[str]]:
+        """Money lost if every open stop is hit, plus the symbols that have no stop at all."""
+        total = 0.0
+        unprotected: list[str] = []
+        for symbol, detail in position_details.items():
+            quantity = float(detail.get("qty", 0.0))
+            if quantity == 0:
                 continue
-            price = latest_prices.get(open_symbol)
-            if price is None:
-                try:
-                    price = float(self.market_data.latest_feature_row(open_symbol)["close"])
-                except (KeyError, IndexError, ValueError, RuntimeError) as exc:
-                    logger.warning("Unable to estimate current price for open position %s: %s", open_symbol, exc)
-                    continue
-                latest_prices[open_symbol] = price
-            total_notional += abs(float(qty)) * abs(float(price))
-        return total_notional
+            price = float(detail.get("current_price", 0.0))
+            stop = stops.get(symbol)
+            if stop is None:
+                unprotected.append(symbol)
+                value = abs(float(detail.get("market_value") or quantity * price))
+                total += value * _UNPROTECTED_RISK_FRACTION
+                continue
+            # A stop already beyond the current price locks in a gain: no risk left.
+            per_share = (price - stop) if quantity > 0 else (stop - price)
+            total += max(per_share, 0.0) * abs(quantity)
+        return total, sorted(unprotected)
 
     def _write_worker_status(self, payload: Dict[str, Any]) -> None:
         current = self.repository.read_runtime_state("worker_status")
@@ -630,10 +658,7 @@ class TradingOrchestrator:
         }
         return len({day for day in distinct_days if day}) >= self.settings.paper_days_required
 
-    @staticmethod
-    def _normalise_order_status(status: Any) -> str:
-        """'OrderStatus.ACCEPTED' (how older rows were stored) and 'accepted' both become 'accepted'."""
-        return str(status or "").strip().lower().rsplit(".", 1)[-1]
+    _normalise_order_status = staticmethod(normalise_order_status)
 
     # ------------------------------------------------------------------
     # Order gating
@@ -660,14 +685,6 @@ class TradingOrchestrator:
         except Exception as exc:
             logger.warning("Market clock unavailable; treating the market as closed: %s", exc)
             return False
-
-    def _open_order_symbols(self) -> set[str] | None:
-        """Symbols with working orders, or None when the broker could not say."""
-        try:
-            return {str(item).upper() for item in self.broker.open_order_symbols()}
-        except Exception as exc:
-            logger.warning("Could not list open orders: %s", exc)
-            return None
 
     def _reconcile_pending_entries(
         self,
@@ -867,8 +884,16 @@ class TradingOrchestrator:
         self._refresh_model_performance(symbol, history_frame)
         equity = self.broker.account_equity()
         daily_pnl = self.broker.day_pnl()
-        open_positions = self.broker.list_open_positions()
-        open_order_symbols = self._open_order_symbols()
+        position_details = self._position_details()
+        open_positions = {
+            position_symbol: float(detail.get("qty", 0.0)) for position_symbol, detail in position_details.items()
+        }
+        working_orders = self._working_orders()
+        open_order_symbols = (
+            None
+            if working_orders is None
+            else {str(order.get("symbol", "")).upper() for order in working_orders}
+        )
         self._reconcile_pending_entries(open_positions, open_order_symbols)
         market_open = self._market_open()
         bar_key = self._bar_key(history)
@@ -880,14 +905,24 @@ class TradingOrchestrator:
             if pending_symbol not in open_positions
         }
         pending_notional = sum(float(item.get("notional", 0.0)) for item in pending_entries.values())
+        pending_risk = sum(float(item.get("risk", 0.0)) for item in pending_entries.values())
         risk_positions = {
             **{pending_symbol: float(item.get("quantity", 0.0)) for pending_symbol, item in pending_entries.items()},
             **open_positions,
         }
         current_open_notional = (
-            self._estimate_open_notional(open_positions, latest_prices={symbol: latest_price}) + pending_notional
+            sum(abs(float(detail.get("market_value", 0.0))) for detail in position_details.values())
+            + pending_notional
         )
-        current_portfolio_heat = (current_open_notional / equity) if equity > 0 else 0.0
+        held_risk, unprotected_positions = self._open_risk(
+            position_details, self._protective_stops(working_orders)
+        )
+        if unprotected_positions and working_orders is not None:
+            logger.warning("Positions without a protective stop order: %s", ", ".join(unprotected_positions))
+        current_open_risk = held_risk + pending_risk
+        # Heat is risk at the stops; exposure is position value. Both as shares of equity.
+        current_portfolio_heat = (current_open_risk / equity) if equity > 0 else 0.0
+        gross_exposure = (current_open_notional / equity) if equity > 0 else 0.0
         live_state = self._portfolio_state_snapshot(symbol, equity, open_positions)
 
         texts = self.news_data.collect_text_corpus(symbol)
@@ -1004,6 +1039,7 @@ class TradingOrchestrator:
             open_positions=risk_positions,
             current_open_notional=current_open_notional,
             peak_equity=live_state.get("max_equity"),
+            current_open_risk=current_open_risk,
         )
         risk_plan.metadata["client_order_id"] = f"agent-{symbol}-{bar_key}"
         if decision.direction != "flat":
@@ -1039,6 +1075,7 @@ class TradingOrchestrator:
                 "symbol": symbol,
                 "equity": equity,
                 "current_portfolio_heat": current_portfolio_heat,
+                "gross_exposure": gross_exposure,
             },
         )
 
@@ -1063,6 +1100,7 @@ class TradingOrchestrator:
             self._pending_entries[symbol] = {
                 "quantity": float(risk_plan.quantity),
                 "notional": float(risk_plan.notional),
+                "risk": float(risk_plan.risk_amount),
             }
             entry_guard = dict(self.repository.read_runtime_state("entry_guard") or {})
             entry_guard[symbol] = bar_key
@@ -1141,6 +1179,9 @@ class TradingOrchestrator:
             "open_positions": open_positions,
             "market_open": market_open,
             "current_portfolio_heat": current_portfolio_heat,
+            "gross_exposure": gross_exposure,
+            "open_risk": current_open_risk,
+            "unprotected_positions": unprotected_positions if working_orders is not None else [],
             "current_strategy": decision.selected_strategy,
             "most_influential_model": decision.most_influential_model,
             "portfolio_rating": decision.rating,
@@ -1163,10 +1204,24 @@ class TradingOrchestrator:
             "status_snapshot": status_snapshot,
         }
 
+    def _reconcile_trades(self) -> None:
+        """Read fills and exits back from the broker so the trade log shows real results."""
+        try:
+            open_positions = {
+                symbol: float(detail.get("qty", 0.0)) for symbol, detail in self._position_details().items()
+            }
+            changed = self.trade_reconciler.reconcile(open_positions)
+        except Exception as exc:
+            logger.warning("Trade reconciliation failed: %s", exc)
+            return
+        if changed:
+            logger.info("Reconciled %d trade record(s) with the broker", len(changed))
+
     def run_cycle(self, symbols: Iterable[str] | None = None) -> list[Dict[str, object]]:
         symbols = list(symbols or self.settings.symbols)
         results = []
         last_error = None
+        self._reconcile_trades()
         for symbol in symbols:
             if self._kill_switch_active():
                 logger.warning("Kill switch enabled — halting cycle before %s", symbol)

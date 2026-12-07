@@ -177,7 +177,7 @@ class TestBuildTradePlan:
             symbol="AAPL",
             decision=_make_decision(direction="long", confidence=1.0, market_regime="bull_trend_low_vol"),
             price=100.0,
-            atr=2.0,
+            atr=4.0,
             interval_width=1.0,
             equity=100_000.0,
             current_daily_pnl=0.0,
@@ -188,9 +188,9 @@ class TestBuildTradePlan:
     def test_trade_risks_about_one_percent_of_equity(self, risk_manager):
         plan = self._plan(risk_manager)
 
-        # stop distance 3.0, 1% of 100k = 1,000 at risk, scaled by ~0.99 uncertainty
+        # stop distance 6.0, 1% of 100k = 1,000 at risk, scaled by 0.99 uncertainty
         assert plan.approved is True
-        assert plan.quantity == 330
+        assert plan.quantity == 165
         assert plan.risk_amount == pytest.approx(990.0)
         assert plan.risk_amount <= 100_000.0 * risk_manager.settings.max_risk_per_trade
 
@@ -199,14 +199,14 @@ class TestBuildTradePlan:
         plan = self._plan(risk_manager, current_open_notional=60_000.0, current_open_risk=2_000.0)
 
         assert plan.approved is True
-        assert plan.quantity == 330
+        assert plan.quantity == 165
         assert plan.metadata["projected_portfolio_heat"] == pytest.approx(0.0299)
 
     def test_heat_cap_shrinks_trade_to_remaining_risk_budget(self, risk_manager):
         plan = self._plan(risk_manager, current_open_risk=9_700.0)
 
         assert plan.approved is True
-        assert plan.quantity == 100  # 300 of risk left / 3.0 stop distance
+        assert plan.quantity == 50  # 300 of risk left / 6.0 stop distance
         assert plan.metadata["projected_portfolio_heat"] <= risk_manager.settings.max_portfolio_heat
         assert "Portfolio heat cap reduced position size" in plan.metadata["notes"]
 

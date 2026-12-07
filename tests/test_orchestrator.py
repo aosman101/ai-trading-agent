@@ -167,6 +167,7 @@ class FakeBroker:
         self.closed = []
         self.positions = {"AAPL": 10.0}
         self.working_symbols = set()
+        self.stops = {}
         self.market_open = True
 
     def account_equity(self):
@@ -181,8 +182,24 @@ class FakeBroker:
     def is_market_open(self):
         return self.market_open
 
-    def open_order_symbols(self):
-        return set(self.working_symbols)
+    def position_details(self):
+        return {
+            symbol: {
+                "qty": quantity,
+                "avg_entry_price": 100.0,
+                "current_price": 100.0,
+                "market_value": quantity * 100.0,
+            }
+            for symbol, quantity in self.positions.items()
+        }
+
+    def working_orders(self):
+        orders = [{"symbol": symbol, "type": "market", "stop_price": None} for symbol in self.working_symbols]
+        orders += [{"symbol": symbol, "type": "stop", "stop_price": price} for symbol, price in self.stops.items()]
+        return orders
+
+    def get_order(self, order_id):
+        return None
 
     def place_bracket_order(self, trade_plan):
         self.orders.append(trade_plan)
@@ -302,6 +319,7 @@ def _build_orchestrator() -> TradingOrchestrator:
     orchestrator.strategy_selector = __import__("app.strategies.selector", fromlist=["StrategySelector"]).StrategySelector()
     orchestrator.risk_manager = __import__("app.risk.risk_manager", fromlist=["RiskManager"]).RiskManager()
     orchestrator.broker = FakeBroker()
+    orchestrator.trade_reconciler = SimpleNamespace(reconcile=lambda open_positions: [])
     orchestrator.rule_strategies = [FakeStrategy("momentum")]
     orchestrator._model_lock = nullcontext()
     orchestrator._pending_entries = {}

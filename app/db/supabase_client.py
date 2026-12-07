@@ -306,6 +306,23 @@ class TradeRepository:
     def recent_trades(self, limit: int = 50) -> List[Dict[str, Any]]:
         return self.read("trades", limit=limit)
 
+    def update_trade(self, broker_order_id: str, updates: Dict[str, Any]) -> None:
+        """Apply reconciled fill and exit details to the trade row for one broker order."""
+        if self.client is not None:
+            try:
+                self.client.table("trades").update(updates).eq("broker_order_id", broker_order_id).execute()
+                return
+            except Exception as exc:
+                logger.warning("Supabase update_trade failed for %s: %s", broker_order_id, exc)
+        if not self._path("trades").exists():
+            return
+        with self._locked("trades"):
+            rows = self._read_local("trades")
+            for row in rows:
+                if str(row.get("broker_order_id")) == str(broker_order_id):
+                    row.update(updates)
+            self._rewrite_local("trades", rows)
+
     def recent_predictions(self, limit: int = 50) -> List[Dict[str, Any]]:
         return self.read("predictions", limit=limit)
 
@@ -487,6 +504,10 @@ class TradeRepository:
         weights = self.latest_model_weights()
         learning = self.learning_progress(limit=20)
         decision_memory = self.recent_decision_memory(limit=20, status=None)
+        # Imported here: the reconciler module is not needed to construct a repository.
+        from app.execution.reconciler import summarize_closed_trades
+
+        performance = summarize_closed_trades(self.recent_trades(limit=500))
         equity_curve = self.equity_curve(limit=200)
         worker_status = self.read_runtime_state("worker_status")
         model_performance = self.read_runtime_state("model_performance")
@@ -503,6 +524,7 @@ class TradeRepository:
             "most_influential_model": current_model,
             "recent_predictions": predictions,
             "recent_trades": trades,
+            "performance": performance,
             "model_weights": weights,
             "model_performance": model_performance,
             "learning_events": learning,
