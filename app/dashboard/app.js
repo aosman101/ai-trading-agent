@@ -200,6 +200,150 @@ async function refreshDashboard() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// General agent: tasks, the owner inbox and ventures
+// ---------------------------------------------------------------------------
+
+const agentGoalEl = document.getElementById("agentGoal");
+const agentRunButtonEl = document.getElementById("agentRunButton");
+const agentFormStatusEl = document.getElementById("agentFormStatus");
+const agentInboxEl = document.getElementById("agentInbox");
+const agentTasksEl = document.getElementById("agentTasks");
+const agentVenturesEl = document.getElementById("agentVentures");
+
+async function apiPost(path, body) {
+  const headers = { "Content-Type": "application/json" };
+  const token = getApiToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const response = await fetch(path, { method: "POST", headers, body: JSON.stringify(body) });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(typeof payload.detail === "string" ? payload.detail : `Request failed with status ${response.status}`);
+  }
+  return payload;
+}
+
+function renderInbox(items) {
+  if (!items || items.length === 0) {
+    return "<p>Nothing is waiting for you.</p>";
+  }
+  return items.map((item) => {
+    const isApproval = item.kind === "approval";
+    const buttons = isApproval
+      ? `<button type="button" data-inbox-id="${escapeHtml(item.id)}" data-decision="approve">Approve and run</button>`
+      : `<button type="button" data-inbox-id="${escapeHtml(item.id)}" data-decision="done">I have done this</button>`;
+    const call = isApproval ? `<pre>${escapeHtml(item.tool)} ${escapeHtml(JSON.stringify(item.tool_input, null, 2))}</pre>` : "";
+    return `
+      <div class="inbox-item">
+        <p><span class="pill">${isApproval ? "Needs your approval" : "For you to do"}</span></p>
+        <p><strong>${escapeHtml(item.title)}</strong></p>
+        <p>${escapeHtml(item.detail)}</p>
+        ${call}
+        <div class="inbox-actions">
+          ${buttons}
+          <button type="button" class="secondary" data-inbox-id="${escapeHtml(item.id)}" data-decision="reject">Reject</button>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderTasks(tasks) {
+  if (!tasks || tasks.length === 0) {
+    return "<p>No tasks yet.</p>";
+  }
+  return tasks.map((task) => {
+    const steps = (task.steps || []).map((step) => `${step.summary || step.tool} [${step.status}]`).join("\n");
+    return `
+      <div class="task-entry">
+        <p><span class="pill">${escapeHtml(task.status)}</span> <strong>${escapeHtml(task.goal)}</strong></p>
+        <p class="hint">${escapeHtml(task.created_at || "")} · ${escapeHtml(task.id)}</p>
+        ${steps ? `<pre>${escapeHtml(steps)}</pre>` : ""}
+        ${task.result ? `<pre>${escapeHtml(task.result)}</pre>` : ""}
+        ${task.error ? `<p><strong>Problem:</strong> ${escapeHtml(task.error)}</p>` : ""}
+      </div>
+    `;
+  }).join("");
+}
+
+function renderVentures(payload) {
+  const ventures = payload.ventures || [];
+  if (ventures.length === 0) {
+    return "<p>No ventures yet. Give the agent a task to start one.</p>";
+  }
+  const ledger = payload.ledger || [];
+  return ventures.map((venture) => {
+    const money = ledger
+      .filter((row) => row.venture.toLowerCase() === venture.name.toLowerCase())
+      .map((row) => `net ${row.net} ${row.currency} (in ${row.revenue}, out ${row.expense})`)
+      .join("; ");
+    const nextSteps = (venture.next_steps || []).map((step) => `<li>${escapeHtml(step)}</li>`).join("");
+    return `
+      <div class="inbox-item">
+        <p><span class="pill">${escapeHtml(venture.status)}</span> <strong>${escapeHtml(venture.name)}</strong></p>
+        <p>${escapeHtml(venture.summary || "")}</p>
+        ${money ? `<p class="hint">Recorded so far: ${escapeHtml(money)}</p>` : ""}
+        ${nextSteps ? `<ul>${nextSteps}</ul>` : ""}
+      </div>
+    `;
+  }).join("");
+}
+
+async function refreshAgent() {
+  try {
+    const [inbox, tasks, ventures] = await Promise.all([
+      apiFetch("/api/agent/inbox"),
+      apiFetch("/api/agent/tasks?limit=10"),
+      apiFetch("/api/agent/ventures"),
+    ]);
+    agentInboxEl.innerHTML = renderInbox(inbox);
+    agentTasksEl.innerHTML = renderTasks(tasks);
+    agentVenturesEl.innerHTML = renderVentures(ventures);
+  } catch (error) {
+    agentInboxEl.innerHTML = `<p><strong>Agent error:</strong> ${escapeHtml(error.message)}</p>`;
+  }
+}
+
+async function startAgentTask() {
+  const goal = agentGoalEl.value.trim();
+  if (goal.length < 3) {
+    agentFormStatusEl.textContent = "Describe the task first.";
+    return;
+  }
+  agentFormStatusEl.textContent = "Starting...";
+  try {
+    const task = await apiPost("/api/agent/tasks", { goal });
+    agentFormStatusEl.textContent = `Started ${task.id}. Its report will appear under Agent Tasks.`;
+    agentGoalEl.value = "";
+    await refreshAgent();
+  } catch (error) {
+    agentFormStatusEl.textContent = error.message;
+  }
+}
+
+async function decideInboxItem(button) {
+  const { inboxId, decision } = button.dataset;
+  button.disabled = true;
+  try {
+    await apiPost(`/api/agent/inbox/${encodeURIComponent(inboxId)}`, { decision });
+  } catch (error) {
+    agentFormStatusEl.textContent = error.message;
+  }
+  await refreshAgent();
+}
+
+agentRunButtonEl.addEventListener("click", startAgentTask);
+agentInboxEl.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-inbox-id]");
+  if (button) {
+    decideInboxItem(button);
+  }
+});
+
 refreshDashboard();
+refreshAgent();
 setInterval(refreshDashboard, 10000);
+setInterval(refreshAgent, 10000);
 sendSignalButtonEl.addEventListener("click", sendSignal);

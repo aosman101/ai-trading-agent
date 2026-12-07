@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <title>AI Trading Agent Dashboard</title>
+  <title>AI Agent Dashboard</title>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <style>
     body { font-family: Arial, sans-serif; margin: 24px; background: #111827; color: #f3f4f6; }
@@ -31,11 +31,43 @@
     .form-status { min-height: 20px; font-size: 14px; }
     .journal-entry { border-top: 1px solid #374151; padding-top: 12px; margin-top: 12px; }
     .journal-entry pre { white-space: pre-wrap; background: #111827; padding: 12px; border-radius: 8px; }
+    .inbox-item { border-top: 1px solid #374151; padding-top: 12px; margin-top: 12px; }
+    .inbox-item pre, .task-entry pre { white-space: pre-wrap; word-break: break-word; background: #111827; padding: 12px; border-radius: 8px; }
+    .inbox-actions { display: flex; gap: 8px; }
+    .inbox-actions button { width: auto; }
+    button.secondary { background: #4b5563; }
+    button.secondary:hover { background: #374151; }
+    .task-entry { border-top: 1px solid #374151; padding-top: 12px; margin-top: 12px; }
   </style>
 </head>
 <body>
-  <h1>AI Trading Agent Dashboard</h1>
-  <p>This page polls the FastAPI backend for current state, trades, model weights, learning progress, and the agent journal.</p>
+  <h1>AI Agent Dashboard</h1>
+  <p>Give the agent work, approve what it wants to do, and watch the trading engine. The page refreshes every ten seconds.</p>
+
+  <div class="grid" style="margin-bottom: 16px;">
+    <div class="card">
+      <h2>Give The Agent A Task</h2>
+      <div class="stack">
+        <p class="hint">Say what you want in plain words: research an idea, build store drafts, review trading. Anything public or involving real money waits in your inbox first.</p>
+        <textarea id="agentGoal" placeholder="e.g. Research three product ideas for my Shopify store and draft the best one"></textarea>
+        <button id="agentRunButton" type="button">Start task</button>
+        <div id="agentFormStatus" class="form-status"></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Your Inbox</h2>
+      <div id="agentInbox">Loading...</div>
+    </div>
+    <div class="card">
+      <h2>Ventures</h2>
+      <div id="agentVentures">Loading...</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom: 16px;">
+    <h2>Agent Tasks</h2>
+    <div id="agentTasks">Loading...</div>
+  </div>
 
   <div class="grid">
     <div class="card">
