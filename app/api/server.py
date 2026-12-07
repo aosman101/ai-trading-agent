@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import secrets
+import threading
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
@@ -11,6 +12,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
+from app.agent.approvals import decide as decide_inbox_item
+from app.agent.core import GeneralAgent
+from app.agent.errors import InboxError
+from app.agent.store import AgentStore
+from app.agent.tools.base import AgentResources
 from app.config import get_settings
 from app.db.supabase_client import TradeRepository
 from app.execution.alpaca_broker import AlpacaBroker
@@ -21,7 +27,7 @@ settings = get_settings()
 settings.validate_runtime_configuration(component="api")
 configure_logging(settings.log_level)
 
-app = FastAPI(title="AI Trading Agent Dashboard", version="0.1.0")
+app = FastAPI(title="AI Agent Dashboard", version="0.2.0")
 _cors_origins = settings.configured_cors_origins or [f"http://localhost:{settings.app_port}"]
 _cors_wildcard = "*" in _cors_origins
 app.add_middleware(
@@ -34,6 +40,10 @@ app.add_middleware(
 
 repository = TradeRepository()
 broker = AlpacaBroker()
+agent_store = AgentStore(settings)
+agent_resources = AgentResources(settings, repository=repository, broker=broker)
+# One agent task at a time in this process: tasks queue rather than overlap.
+_agent_task_lock = threading.Lock()
 
 dashboard_dir = Path(__file__).resolve().parent.parent / "dashboard"
 app.mount("/static", StaticFiles(directory=str(dashboard_dir)), name="static")
@@ -395,3 +405,104 @@ def journal(
     """
     entries = repository.recent_journal(limit=limit, symbol=symbol.upper() if symbol else None)
     return JSONResponse(entries)
+
+
+# ---------------------------------------------------------------------------
+# General agent — tasks, the owner inbox and ventures
+# ---------------------------------------------------------------------------
+
+
+class AgentTaskRequest(BaseModel):
+    goal: str = Field(min_length=3, max_length=4000)
+
+
+class InboxDecisionRequest(BaseModel):
+    decision: str = Field(pattern="^(approve|reject|done)$")
+    note: Optional[str] = Field(default=None, max_length=1000)
+
+
+def _require_agent_write_access() -> None:
+    """Starting tasks and deciding inbox items need API_BEARER_TOKEN to be set.
+
+    Both spend money or act on the owner's accounts. Without a token the API
+    accepts requests from any page open in the owner's browser, so an
+    unauthenticated dev server only exposes the agent read-only. The command
+    line (python -m app.agent) works without a token.
+    """
+    if not settings.api_bearer_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Set API_BEARER_TOKEN to control the agent through the API, or use python -m app.agent.",
+        )
+
+
+def _run_agent_task(task_id: str) -> None:
+    with _agent_task_lock:
+        try:
+            GeneralAgent(settings=settings, store=agent_store, resources=agent_resources).run_task(task_id)
+        except Exception as exc:  # run_task records model and tool failures itself
+            agent_store.update_task(task_id, status="failed", error=str(exc), finished_at=utc_now_iso())
+
+
+@app.post("/api/agent/tasks")
+def create_agent_task(body: AgentTaskRequest, _: None = Depends(_require_api_auth)) -> JSONResponse:
+    """Give the agent a task. It runs in the background; poll the task for its report."""
+    _require_agent_write_access()
+    task = agent_store.create_task(body.goal.strip(), source="api")
+    threading.Thread(target=_run_agent_task, args=(task["id"],), daemon=True).start()
+    return JSONResponse(task, status_code=202)
+
+
+@app.get("/api/agent/tasks")
+def list_agent_tasks(
+    limit: int = Query(default=20, ge=1, le=200),
+    _: None = Depends(_require_api_auth),
+) -> JSONResponse:
+    return JSONResponse(agent_store.list_tasks(limit=limit))
+
+
+@app.get("/api/agent/tasks/{task_id}")
+def get_agent_task(task_id: str, _: None = Depends(_require_api_auth)) -> JSONResponse:
+    task = agent_store.get_task(task_id)
+    if task is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such task")
+    return JSONResponse(task)
+
+
+@app.get("/api/agent/inbox")
+def agent_inbox(
+    status_filter: Optional[str] = Query(default="pending", alias="status"),
+    _: None = Depends(_require_api_auth),
+) -> JSONResponse:
+    """What is waiting for the owner. Pass status=all for decided items too."""
+    wanted = None if status_filter in (None, "", "all") else status_filter
+    return JSONResponse(agent_store.list_inbox(status=wanted))
+
+
+@app.post("/api/agent/inbox/{item_id}")
+def decide_agent_inbox_item(
+    item_id: str,
+    body: InboxDecisionRequest,
+    _: None = Depends(_require_api_auth),
+) -> JSONResponse:
+    """Approve (runs the parked action now), reject, or mark an owner action done."""
+    _require_agent_write_access()
+    try:
+        item = decide_inbox_item(
+            item_id,
+            body.decision,
+            body.note,
+            settings=settings,
+            store=agent_store,
+            resources=agent_resources,
+        )
+    except InboxError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    return JSONResponse(item)
+
+
+@app.get("/api/agent/ventures")
+def agent_ventures(_: None = Depends(_require_api_auth)) -> JSONResponse:
+    return JSONResponse(
+        {"ventures": agent_store.list_ventures(), "ledger": agent_store.ledger_summary()["by_venture"]}
+    )
