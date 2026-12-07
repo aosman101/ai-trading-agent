@@ -103,6 +103,19 @@ def _normalise_dsi_status(worker_status: dict) -> dict[str, object]:
     }
 
 
+def _kill_switch_state() -> dict[str, object]:
+    """Combine the KILL_SWITCH env setting with the runtime control the worker reads each cycle."""
+    controls = repository.read_runtime_state("controls") or {}
+    runtime_enabled = bool(controls.get("kill_switch"))
+    return {
+        "active": bool(settings.kill_switch or runtime_enabled),
+        "env": bool(settings.kill_switch),
+        "runtime": runtime_enabled,
+        "reason": controls.get("kill_switch_reason"),
+        "updated_at": controls.get("kill_switch_updated_at"),
+    }
+
+
 def _build_status_payload() -> dict[str, object]:
     snapshot = repository.dashboard_snapshot()
     worker_status = snapshot.get("worker_status") or {}
@@ -112,10 +125,13 @@ def _build_status_payload() -> dict[str, object]:
     account_equity = worker_status.get("account_equity", broker_status.get("equity", settings.paper_equity_fallback))
     open_positions = worker_status.get("open_positions", broker_status.get("open_positions", {}))
     day_pnl = worker_status.get("day_pnl", 0.0)
+    kill_switch = _kill_switch_state()
     payload = {
         "trading_mode": settings.trading_mode,
         "live_enabled": settings.enable_live_trading,
-        "kill_switch": settings.kill_switch,
+        "kill_switch": kill_switch["active"],
+        "kill_switch_detail": kill_switch,
+        "market_open": worker_status.get("market_open"),
         "current_strategy": snapshot.get("current_strategy"),
         "most_influential_model": snapshot.get("most_influential_model"),
         "market_regime": worker_status.get("market_regime"),
@@ -182,8 +198,57 @@ def health() -> JSONResponse:
 
 
 @app.get("/api/status")
-def status(_: None = Depends(_require_api_auth)) -> JSONResponse:
+def api_status(_: None = Depends(_require_api_auth)) -> JSONResponse:
+    # Not named `status`: that would shadow the fastapi.status module used by
+    # every handler in this file for its HTTP status codes.
     return JSONResponse(_build_status_payload())
+
+
+# ---------------------------------------------------------------------------
+# Kill switch — takes effect on the worker's next cycle, no restart needed
+# ---------------------------------------------------------------------------
+
+
+class KillSwitchRequest(BaseModel):
+    enabled: bool
+    reason: Optional[str] = Field(default=None, max_length=500)
+
+
+@app.get("/api/kill-switch")
+def get_kill_switch(_: None = Depends(_require_api_auth)) -> JSONResponse:
+    return JSONResponse(_kill_switch_state())
+
+
+@app.post("/api/kill-switch")
+def set_kill_switch(body: KillSwitchRequest, _: None = Depends(_require_api_auth)) -> JSONResponse:
+    """Stop (or resume) new orders. Open positions keep their stop and target orders.
+
+    Engaging is always allowed. Releasing needs API_BEARER_TOKEN to be set, so an
+    unauthenticated dev server cannot be used to switch trading back on.
+    """
+    if not body.enabled and not settings.api_bearer_token.strip():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Set API_BEARER_TOKEN to release the kill switch through the API.",
+        )
+    controls = dict(repository.read_runtime_state("controls") or {})
+    controls.update(
+        {
+            "kill_switch": body.enabled,
+            "kill_switch_reason": body.reason,
+            "kill_switch_updated_at": utc_now_iso(),
+        }
+    )
+    repository.write_runtime_state("controls", controls)
+    repository.log_learning_event(
+        {
+            "created_at": utc_now_iso(),
+            "event_type": "kill_switch_engaged" if body.enabled else "kill_switch_released",
+            "message": body.reason or ("Kill switch engaged" if body.enabled else "Kill switch released"),
+            "payload": {"enabled": body.enabled},
+        }
+    )
+    return JSONResponse(_kill_switch_state())
 
 
 @app.get("/api/dashboard")

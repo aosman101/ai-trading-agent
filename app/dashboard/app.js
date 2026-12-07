@@ -125,6 +125,31 @@ async function sendSignal() {
   }
 }
 
+async function setKillSwitch(enabled) {
+  const noteEl = document.getElementById("killSwitchStatus");
+  try {
+    const token = getApiToken();
+    const headers = { "Content-Type": "application/json" };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    const response = await fetch("/api/kill-switch", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ enabled, reason: "Set from dashboard" }),
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.detail || `Request failed with status ${response.status}`);
+    }
+    await refreshDashboard();
+  } catch (error) {
+    if (noteEl) {
+      noteEl.textContent = error.message;
+    }
+  }
+}
+
 async function refreshDashboard() {
   try {
     const [status, dashboard, equity, weights, journal] = await Promise.all([
@@ -138,7 +163,10 @@ async function refreshDashboard() {
     statusEl.innerHTML = `
       <p><span class="pill">Mode: ${escapeHtml(status.trading_mode)}</span></p>
       <p>Live Enabled: <strong>${escapeHtml(status.live_enabled)}</strong></p>
-      <p>Kill Switch: <strong>${escapeHtml(status.kill_switch)}</strong></p>
+      <p>Kill Switch: <strong>${escapeHtml(status.kill_switch)}</strong>
+        <button id="killSwitchButton" type="button">${status.kill_switch ? "Release" : "Engage"}</button>
+        <span id="killSwitchStatus"></span></p>
+      <p>Market Open: <strong>${escapeHtml(status.market_open ?? "n/a")}</strong></p>
       <p>Worker Healthy: <strong>${escapeHtml(status.worker_healthy)}</strong></p>
       <p>DSI Healthy: <strong>${escapeHtml(status.dsi_status?.configured ? (status.dsi_status.available && !(status.dsi_status.missing_models || []).length && !Object.keys(status.dsi_status.errors || {}).length) : "not configured")}</strong></p>
       <p>Broker Mode: <strong>${escapeHtml(status.broker_status?.mode || "n/a")}</strong></p>
@@ -155,6 +183,8 @@ async function refreshDashboard() {
       <p>Last Error: <strong>${escapeHtml(status.last_error || status.worker_error || "none")}</strong></p>
     `;
 
+    document.getElementById("killSwitchButton").addEventListener("click", () => setKillSwitch(!status.kill_switch));
+
     weightsEl.textContent = JSON.stringify(weights.payload || {}, null, 2);
     learningEl.innerHTML = renderTable(dashboard.learning_events || []);
     tradesEl.innerHTML = renderTable(dashboard.recent_trades || []);
@@ -166,7 +196,7 @@ async function refreshDashboard() {
     equityChart.data.datasets[0].data = points.map((item) => item.equity);
     equityChart.update();
   } catch (error) {
-    statusEl.innerHTML = `<p><strong>Dashboard error:</strong> ${error.message}</p>`;
+    statusEl.innerHTML = `<p><strong>Dashboard error:</strong> ${escapeHtml(error.message)}</p>`;
   }
 }
 

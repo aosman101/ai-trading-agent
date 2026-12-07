@@ -1,9 +1,16 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, List
+from typing import Any, Dict, Iterable, Iterator, List
+
+try:  # POSIX only; on Windows the local store runs without cross-process locks.
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from app.config import get_settings
 from app.utils.logging import get_logger
@@ -58,11 +65,45 @@ class TradeRepository:
     def _runtime_state_path(self) -> Path:
         return self.base_path / "runtime_state.json"
 
+    # Rows in these tables are updated later, so they need a stable local id.
+    # The append-only tables do not, which spares re-reading the whole file on
+    # every insert.
+    _TABLES_WITH_LOCAL_IDS = frozenset({"decision_memory", "external_signals"})
+
+    @contextmanager
+    def _locked(self, name: str) -> Iterator[None]:
+        """Serialise access to one local file across the API and worker processes."""
+        lock_path = self.base_path / f".{name}.lock"
+        with lock_path.open("a", encoding="utf-8") as handle:
+            if fcntl is not None:
+                fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(handle, fcntl.LOCK_UN)
+
+    @staticmethod
+    def _atomic_write(path: Path, text: str) -> None:
+        """Replace a file in one step so a reader or a crash never sees half of it."""
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+
+    def _rewrite_local(self, table: str, rows: Iterable[Dict[str, Any]]) -> None:
+        text = "".join(json.dumps(row, default=str) + "\n" for row in rows)
+        self._atomic_write(self._path(table), text)
+
     def _append_local(self, table: str, record: Dict[str, Any]) -> None:
-        if "id" not in record and "_local_id" not in record:
-            record = {**record, "_local_id": self._next_local_id(table)}
-        with self._path(table).open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(record, default=str) + "\n")
+        with self._locked(table):
+            if (
+                table in self._TABLES_WITH_LOCAL_IDS
+                and "id" not in record
+                and "_local_id" not in record
+            ):
+                record = {**record, "_local_id": self._next_local_id(table)}
+            with self._path(table).open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, default=str) + "\n")
 
     def _next_local_id(self, table: str) -> int:
         rows = self._read_local(table)
@@ -81,8 +122,14 @@ class TradeRepository:
         with path.open("r", encoding="utf-8") as handle:
             for line in handle:
                 line = line.strip()
-                if line:
+                if not line:
+                    continue
+                try:
                     rows.append(json.loads(line))
+                except json.JSONDecodeError:
+                    # A torn line (for example from a crash mid-append) must not
+                    # take the whole table down with it.
+                    logger.warning("Skipping unreadable line in %s", path.name)
         return rows
 
     def _read_runtime_state_local(self) -> Dict[str, Dict[str, Any]]:
@@ -93,13 +140,13 @@ class TradeRepository:
             return json.load(handle)
 
     def _write_runtime_state_local(self, state_key: str, payload: Dict[str, Any]) -> None:
-        state = self._read_runtime_state_local()
-        state[state_key] = {
-            "updated_at": utc_now_iso(),
-            "payload": payload,
-        }
-        with self._runtime_state_path().open("w", encoding="utf-8") as handle:
-            json.dump(state, handle, default=str)
+        with self._locked("runtime_state"):
+            state = self._read_runtime_state_local()
+            state[state_key] = {
+                "updated_at": utc_now_iso(),
+                "payload": payload,
+            }
+            self._atomic_write(self._runtime_state_path(), json.dumps(state, default=str))
 
     def _validate_table(self, table: str) -> None:
         if table not in self.TABLES:
@@ -247,14 +294,14 @@ class TradeRepository:
         path = self._path("decision_memory")
         if not path.exists():
             return
-        rows = self._read_local("decision_memory")
-        with path.open("w", encoding="utf-8") as handle:
+        with self._locked("decision_memory"):
+            rows = self._read_local("decision_memory")
             for row in rows:
                 same_id = row_id is not None and str(row.get("id") or row.get("_local_id")) == str(row_id)
                 same_key = row.get("symbol") == symbol and str(row.get("trade_date")) == trade_date
                 if same_id or same_key:
                     row.update(updates)
-                handle.write(json.dumps(row, default=str) + "\n")
+            self._rewrite_local("decision_memory", rows)
 
     def recent_trades(self, limit: int = 50) -> List[Dict[str, Any]]:
         return self.read("trades", limit=limit)
@@ -348,12 +395,14 @@ class TradeRepository:
         if not path.exists():
             return
         ids_set = set(str(sid) for sid in signal_ids)
-        rows = self._read_local("external_signals")
-        with path.open("w", encoding="utf-8") as handle:
+        # Read and rewrite under one lock: the API appends to this file from
+        # another process, and an unlocked rewrite would drop those signals.
+        with self._locked("external_signals"):
+            rows = self._read_local("external_signals")
             for row in rows:
                 if str(row.get("id", "")) in ids_set or str(row.get("_local_id", "")) in ids_set:
                     row["consumed_at"] = now
-                handle.write(json.dumps(row, default=str) + "\n")
+            self._rewrite_local("external_signals", rows)
 
     def list_external_signals(self, limit: int = 50) -> List[Dict[str, Any]]:
         return self.read("external_signals", limit=limit)
