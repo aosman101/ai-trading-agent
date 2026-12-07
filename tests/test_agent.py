@@ -491,6 +491,16 @@ def test_api_failure_marks_the_task_failed_instead_of_raising(settings, store):
     assert task["finished_at"] is not None
 
 
+def test_missing_credentials_are_explained_in_plain_words(settings, store):
+    sdk_error = TypeError('"Could not resolve authentication method. Expected one of api_key, auth_token..."')
+    agent, _ = make_agent(settings, store, [sdk_error], [])
+
+    task = agent.run("Anything")
+
+    assert task["status"] == "failed"
+    assert "ant auth login" in task["error"] and "ANTHROPIC_API_KEY" in task["error"]
+
+
 def test_empty_goal_is_rejected(settings, store):
     agent, _ = make_agent(settings, store, [], [])
     with pytest.raises(ValueError):

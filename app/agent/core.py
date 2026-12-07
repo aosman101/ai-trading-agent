@@ -29,6 +29,7 @@ _USAGE_FIELDS = (
     "cache_read_input_tokens",
     "cache_creation_input_tokens",
 )
+_NO_CREDENTIALS = "No Anthropic credentials found. Run `ant auth login`, or set ANTHROPIC_API_KEY in .env."
 _WRAP_UP_NOTE = (
     "This task is at its turn limit. Do not call any more tools. Update nothing further; write "
     "your final report now, including what is unfinished."
@@ -46,9 +47,7 @@ def build_client(settings: Settings) -> Any:
     try:
         return anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
     except Exception as exc:
-        raise AgentConfigError(
-            "No Anthropic credentials found. Run `ant auth login`, or set ANTHROPIC_API_KEY in .env."
-        ) from exc
+        raise AgentConfigError(_NO_CREDENTIALS) from exc
 
 
 class GeneralAgent:
@@ -155,8 +154,11 @@ class GeneralAgent:
         except AgentConfigError as exc:
             outcome = {"status": "failed", "error": str(exc)}
         except Exception as exc:
-            logger.exception("Agent task %s failed", task_id)
-            outcome = {"status": "failed", "error": _describe_api_error(exc)}
+            message = _describe_api_error(exc)
+            # A known API failure is fully described by its message; only an
+            # unexpected one needs the stack trace in the log.
+            logger.error("Agent task %s failed: %s", task_id, message, exc_info=message.startswith(type(exc).__name__))
+            outcome = {"status": "failed", "error": message}
         updated = self.store.update_task(task_id, finished_at=utc_now_iso(), usage=usage, **outcome)
         return updated or {**task, **outcome, "usage": usage}
 
@@ -263,6 +265,9 @@ class GeneralAgent:
 
 def _describe_api_error(exc: Exception) -> str:
     """Turn an SDK exception into one line the owner can act on."""
+    if isinstance(exc, TypeError) and "authentication method" in str(exc):
+        # The SDK only looks for credentials when the first request is sent.
+        return _NO_CREDENTIALS
     try:
         import anthropic
     except ImportError:
