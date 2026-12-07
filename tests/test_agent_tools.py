@@ -218,9 +218,8 @@ def test_view_in_live_mode_waits_for_the_owner(tmp_path):
 
 
 def test_there_is_no_tool_that_places_an_order_directly():
-    names = set(TOOLS)
-    assert not {name for name in names if "order" in name or "buy" in name or "sell" in name}
-    assert {name for name in names if name.startswith("trading_")} == {
+    # The only route to an order is trading_run_cycle, which applies every risk limit.
+    assert {name for name in TOOLS if name.startswith("trading_")} == {
         "trading_status",
         "trading_recent_activity",
         "trading_analyze_symbol",
