@@ -60,6 +60,7 @@ def _cmd_run(args: argparse.Namespace) -> int:
 
 def _cmd_inbox(args: argparse.Namespace) -> int:
     store = AgentStore()
+    store.recover_interrupted()
     _print_inbox(store.list_inbox(status=None if args.all else PENDING))
     return 0
 
@@ -76,7 +77,9 @@ def _cmd_decide(args: argparse.Namespace) -> int:
 
 
 def _cmd_tasks(args: argparse.Namespace) -> int:
-    for task in AgentStore().list_tasks(limit=args.limit):
+    store = AgentStore()
+    store.recover_interrupted()
+    for task in store.list_tasks(limit=args.limit):
         print(f"{task['id']}  [{task['status']}]  {task['created_at'][:16]}  {task['goal'][:90]}")
         if args.verbose:
             for step in task.get("steps") or []:

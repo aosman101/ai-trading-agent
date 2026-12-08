@@ -437,11 +437,16 @@ def _require_agent_write_access() -> None:
 
 
 def _run_agent_task(task_id: str) -> None:
-    with _agent_task_lock:
-        try:
-            GeneralAgent(settings=settings, store=agent_store, resources=agent_resources).run_task(task_id)
-        except Exception as exc:  # run_task records model and tool failures itself
-            agent_store.update_task(task_id, status="failed", error=str(exc), finished_at=utc_now_iso())
+    # A task queued behind another one is alive, just waiting: keep its
+    # heartbeat going so it is not mistaken for one whose process died.
+    with agent_store.task_keep_alive(task_id):
+        _agent_task_lock.acquire()
+    try:
+        GeneralAgent(settings=settings, store=agent_store, resources=agent_resources).run_task(task_id)
+    except Exception as exc:  # run_task records model and tool failures itself
+        agent_store.update_task(task_id, status="failed", error=str(exc), finished_at=utc_now_iso())
+    finally:
+        _agent_task_lock.release()
 
 
 @app.post("/api/agent/tasks")
@@ -458,11 +463,13 @@ def list_agent_tasks(
     limit: int = Query(default=20, ge=1, le=200),
     _: None = Depends(_require_api_auth),
 ) -> JSONResponse:
+    agent_store.recover_interrupted()
     return JSONResponse(agent_store.list_tasks(limit=limit))
 
 
 @app.get("/api/agent/tasks/{task_id}")
 def get_agent_task(task_id: str, _: None = Depends(_require_api_auth)) -> JSONResponse:
+    agent_store.recover_interrupted()
     task = agent_store.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such task")
@@ -476,6 +483,7 @@ def agent_inbox(
 ) -> JSONResponse:
     """What is waiting for the owner. Pass status=all for decided items too."""
     wanted = None if status_filter in (None, "", "all") else status_filter
+    agent_store.recover_interrupted()
     return JSONResponse(agent_store.list_inbox(status=wanted))
 
 
