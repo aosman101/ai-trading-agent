@@ -96,3 +96,69 @@ def test_ventures_endpoint_returns_ventures_and_ledger(isolated_agent):
 
     assert payload["ventures"][0]["name"] == "Mug shop"
     assert payload["ledger"][0]["net"] == 24.0
+
+
+# ----------------------------------------------------------------------
+# Interrupted work
+# ----------------------------------------------------------------------
+
+LONG_AGO = "2026-01-01T00:00:00+00:00"
+
+
+def test_task_list_reports_a_task_whose_process_died_as_interrupted(isolated_agent):
+    store, _ = isolated_agent
+    task = store.create_task("Cut off by a restart")
+    store.update_task(task["id"], heartbeat_at=LONG_AGO)
+
+    listed = client.get("/api/agent/tasks", headers=AUTH).json()
+
+    assert listed[0]["status"] == "interrupted"
+    assert client.get(f"/api/agent/tasks/{task['id']}", headers=AUTH).json()["status"] == "interrupted"
+
+
+def test_inbox_reports_an_approved_action_cut_off_mid_run_as_failed(isolated_agent):
+    store, _ = isolated_agent
+    item = store.add_inbox_item(kind="approval", title="Publish", detail="public", tool="echo", tool_input={"text": "x"})
+    store.transition_inbox_item(item["id"], expected="pending", status="executing", decided_at=LONG_AGO)
+
+    listed = client.get("/api/agent/inbox?status=all", headers=AUTH).json()
+
+    assert listed[0]["status"] == "failed"
+    assert "outcome is unknown" in listed[0]["result"]
+
+
+def test_a_task_waiting_its_turn_stays_alive_until_it_runs(isolated_agent, monkeypatch):
+    """Tasks run one at a time; one queued behind a long task must not be written off as dead."""
+    import threading
+    import time
+    from datetime import datetime
+
+    store, _ = isolated_agent
+    store.heartbeat_seconds = 0.02
+    ran: list[str] = []
+
+    class FakeAgent:
+        def __init__(self, **kwargs):
+            pass
+
+        def run_task(self, task_id):
+            ran.append(task_id)
+
+    monkeypatch.undo()  # put the real _run_agent_task back, then re-apply what it needs
+    monkeypatch.setattr(server, "agent_store", store)
+    monkeypatch.setattr(server, "GeneralAgent", FakeAgent)
+    task = store.create_task("Queued behind another task")
+
+    server._agent_task_lock.acquire()
+    try:
+        runner = threading.Thread(target=server._run_agent_task, args=(task["id"],))
+        runner.start()
+        time.sleep(0.15)
+        waiting = store.get_task(task["id"])
+        assert ran == []
+        assert datetime.fromisoformat(waiting["heartbeat_at"]) > datetime.fromisoformat(waiting["created_at"])
+    finally:
+        server._agent_task_lock.release()
+    runner.join(timeout=5)
+
+    assert ran == [task["id"]]

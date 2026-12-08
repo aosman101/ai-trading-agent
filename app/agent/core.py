@@ -147,18 +147,24 @@ class GeneralAgent:
         task = self.store.get_task(task_id)
         if task is None:
             raise ValueError(f"No task {task_id}.")
+        # Anything an earlier process left half done is closed first, so the
+        # model's opening view of the inbox is true.
+        self.store.recover_interrupted()
         ctx = ToolContext(settings=self.settings, store=self.store, resources=self.resources, task_id=task_id)
         usage: Dict[str, int] = {field: 0 for field in _USAGE_FIELDS}
-        try:
-            outcome = self._loop(task["goal"], ctx, usage, on_event or (lambda event: None))
-        except AgentConfigError as exc:
-            outcome = {"status": "failed", "error": str(exc)}
-        except Exception as exc:
-            message = _describe_api_error(exc)
-            # A known API failure is fully described by its message; only an
-            # unexpected one needs the stack trace in the log.
-            logger.error("Agent task %s failed: %s", task_id, message, exc_info=message.startswith(type(exc).__name__))
-            outcome = {"status": "failed", "error": message}
+        # The heartbeat ends before the final status is written, so a late
+        # beat can never land on a finished task.
+        with self.store.task_keep_alive(task_id):
+            try:
+                outcome = self._loop(task["goal"], ctx, usage, on_event or (lambda event: None))
+            except AgentConfigError as exc:
+                outcome = {"status": "failed", "error": str(exc)}
+            except Exception as exc:
+                message = _describe_api_error(exc)
+                # A known API failure is fully described by its message; only an
+                # unexpected one needs the stack trace in the log.
+                logger.error("Agent task %s failed: %s", task_id, message, exc_info=message.startswith(type(exc).__name__))
+                outcome = {"status": "failed", "error": message}
         updated = self.store.update_task(task_id, finished_at=utc_now_iso(), usage=usage, **outcome)
         return updated or {**task, **outcome, "usage": usage}
 

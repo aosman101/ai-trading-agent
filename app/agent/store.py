@@ -3,9 +3,11 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import threading
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterator, List, TypeVar
+from typing import Any, Callable, ContextManager, Dict, Iterator, List, TypeVar
 
 try:  # POSIX only; on Windows the store runs without cross-process locks.
     import fcntl
@@ -13,7 +15,10 @@ except ImportError:  # pragma: no cover
     fcntl = None  # type: ignore[assignment]
 
 from app.config import Settings, get_settings
-from app.utils.time import utc_now_iso
+from app.utils.logging import get_logger
+from app.utils.time import utc_now, utc_now_iso
+
+logger = get_logger(__name__)
 
 T = TypeVar("T")
 
@@ -26,7 +31,32 @@ FAILED = "failed"
 REJECTED = "rejected"
 DONE = "done"
 
+# Task statuses. "interrupted" is set here, not by the agent: it means the
+# process running the task went away (a restart, a crash) before it finished.
+RUNNING = "running"
+INTERRUPTED = "interrupted"
+
 _MAX_TASKS_KEPT = 200
+
+# Work in progress refreshes a heartbeat. With no heartbeat for this long the
+# process doing the work is taken to be gone: six beats missed in a row.
+STALE_AFTER_SECONDS = 180.0
+_TASK_INTERRUPTED = (
+    "The process running this task stopped before it finished (a restart or a crash). The steps "
+    "above are what it had done by then. Start the task again to carry on."
+)
+_ACTION_INTERRUPTED = (
+    "The process stopped while this approved action was running, so its outcome is unknown. "
+    "Check whether it took effect before asking for it again."
+)
+
+
+def _parse_timestamp(value: Any) -> datetime | None:
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def _new_id(prefix: str) -> str:
@@ -39,6 +69,9 @@ class AgentStore:
     The API, the worker and the command line all read and write these files,
     so every change happens under a file lock and is written atomically.
     """
+
+    # Seconds between heartbeats while a task or an approved action runs.
+    heartbeat_seconds: float = 30.0
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
@@ -86,12 +119,14 @@ class AgentStore:
     # ------------------------------------------------------------------
 
     def create_task(self, goal: str, source: str = "cli") -> Dict[str, Any]:
+        created_at = utc_now_iso()
         task = {
             "id": _new_id("task"),
             "goal": goal,
             "source": source,
-            "status": "running",
-            "created_at": utc_now_iso(),
+            "status": RUNNING,
+            "created_at": created_at,
+            "heartbeat_at": created_at,
             "finished_at": None,
             "result": None,
             "error": None,
@@ -195,6 +230,118 @@ class AgentStore:
             return None
 
         return self._mutate("inbox", change)
+
+    # ------------------------------------------------------------------
+    # Heartbeats and interrupted work
+    # ------------------------------------------------------------------
+
+    def touch_task(self, task_id: str, now: datetime | None = None) -> None:
+        """Record that a running task is still alive."""
+        stamp = (now or utc_now()).isoformat()
+
+        def change(rows: List[Dict[str, Any]]) -> None:
+            for row in rows:
+                if row.get("id") == task_id:
+                    if row.get("status") == INTERRUPTED:
+                        # It was written off while its process was only asleep
+                        # (a laptop lid closed mid-task). It is plainly back.
+                        row.update({"status": RUNNING, "error": None, "finished_at": None})
+                    if row.get("status") == RUNNING:
+                        row["heartbeat_at"] = stamp
+                    return
+
+        self._mutate("tasks", change)
+
+    def touch_inbox_item(self, item_id: str, now: datetime | None = None) -> None:
+        """Record that an approved action is still running."""
+        stamp = (now or utc_now()).isoformat()
+
+        def change(rows: List[Dict[str, Any]]) -> None:
+            for row in rows:
+                if row.get("id") == item_id:
+                    if row.get("status") == FAILED and row.get("result") == _ACTION_INTERRUPTED:
+                        row.update({"status": EXECUTING, "result": None})
+                    if row.get("status") == EXECUTING:
+                        row["heartbeat_at"] = stamp
+                    return
+
+        self._mutate("inbox", change)
+
+    @contextmanager
+    def _keep_alive(self, touch: Callable[[], None], label: str) -> Iterator[None]:
+        stop = threading.Event()
+
+        def beat() -> None:
+            while not stop.wait(self.heartbeat_seconds):
+                try:
+                    touch()
+                except Exception as exc:  # a missed beat must never break the work itself
+                    logger.warning("Heartbeat for %s failed: %s", label, exc)
+
+        thread = threading.Thread(target=beat, name=f"agent-heartbeat-{label}", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join(timeout=5.0)
+
+    def task_keep_alive(self, task_id: str) -> ContextManager[None]:
+        """Context manager: refresh the task's heartbeat until the block ends."""
+        return self._keep_alive(lambda: self.touch_task(task_id), task_id)
+
+    def inbox_keep_alive(self, item_id: str) -> ContextManager[None]:
+        """Context manager: refresh an executing inbox item's heartbeat until the block ends."""
+        return self._keep_alive(lambda: self.touch_inbox_item(item_id), item_id)
+
+    def recover_interrupted(
+        self,
+        now: datetime | None = None,
+        stale_after_seconds: float = STALE_AFTER_SECONDS,
+    ) -> Dict[str, int]:
+        """Close work whose process has gone away, and return how many of each were closed.
+
+        A running task becomes "interrupted". An approved action that was mid-run
+        becomes "failed" with a note that its outcome is unknown, so nobody
+        assumes it happened or approves it twice blind.
+        """
+        moment = now or utc_now()
+        cutoff = moment - timedelta(seconds=stale_after_seconds)
+
+        def stale(row: Dict[str, Any], *fields: str) -> bool:
+            last_seen = next((_parse_timestamp(row.get(field)) for field in fields if row.get(field)), None)
+            return last_seen is None or last_seen < cutoff
+
+        def stale_task(row: Dict[str, Any]) -> bool:
+            return row.get("status") == RUNNING and stale(row, "heartbeat_at", "created_at")
+
+        def stale_action(row: Dict[str, Any]) -> bool:
+            return row.get("status") == EXECUTING and stale(row, "heartbeat_at", "decided_at", "created_at")
+
+        def close_tasks(rows: List[Dict[str, Any]]) -> int:
+            found = [row for row in rows if stale_task(row)]
+            for row in found:
+                row.update({"status": INTERRUPTED, "error": _TASK_INTERRUPTED, "finished_at": moment.isoformat()})
+            return len(found)
+
+        def close_actions(rows: List[Dict[str, Any]]) -> int:
+            found = [row for row in rows if stale_action(row)]
+            for row in found:
+                row.update({"status": FAILED, "result": _ACTION_INTERRUPTED})
+            return len(found)
+
+        # This runs on every dashboard refresh, so look before taking a lock
+        # and rewriting a file: almost always there is nothing to do.
+        closed = {"tasks": 0, "inbox": 0}
+        if any(stale_task(row) for row in self._read("tasks")):
+            closed["tasks"] = self._mutate("tasks", close_tasks)
+        if any(stale_action(row) for row in self._read("inbox")):
+            closed["inbox"] = self._mutate("inbox", close_actions)
+        if closed["tasks"] or closed["inbox"]:
+            logger.warning(
+                "Closed interrupted agent work: %d task(s), %d approved action(s)", closed["tasks"], closed["inbox"]
+            )
+        return closed
 
     # ------------------------------------------------------------------
     # Ventures

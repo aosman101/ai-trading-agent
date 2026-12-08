@@ -65,7 +65,8 @@ def decide(
         task_id=item.get("task_id"),
         approved=True,
     )
-    outcome = run_tool(tool, ctx, item.get("tool_input") or {})
+    with store.inbox_keep_alive(item_id):
+        outcome = run_tool(tool, ctx, item.get("tool_input") or {})
     final_status = FAILED if outcome.is_error else EXECUTED
     logger.info("Inbox item %s (%s) %s", item_id, tool.name, final_status)
     updated = store.transition_inbox_item(item_id, expected=EXECUTING, status=final_status, result=outcome.content)
