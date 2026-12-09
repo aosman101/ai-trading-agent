@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -12,13 +13,44 @@ _MAX_WRITE_CHARS = 400_000
 _MAX_LISTED = 500
 
 
-def _resolve(ctx: ToolContext, relative_path: str) -> Path:
-    """Map a workspace-relative path to a real one, refusing anything outside the workspace."""
-    root = ctx.settings.agent_workspace_path.resolve()
-    candidate = (root / relative_path.strip().lstrip("/")).resolve()
-    if candidate != root and root not in candidate.parents:
+def _inside(root: Path, path: Path) -> bool:
+    return path == root or root in path.parents
+
+
+def resolve_in_workspace(root: Path, relative_path: str) -> Path:
+    """Map a workspace-relative path to a real one, refusing anything outside the workspace.
+
+    Links are followed before the check, so a link inside the workspace that
+    points elsewhere is refused too. Shared by the agent's file tools and the
+    dashboard's file viewer.
+    """
+    root = root.resolve()
+    candidate = (root / relative_path.strip().lstrip("/\\")).resolve()
+    if not _inside(root, candidate):
         raise ToolError("Paths must stay inside the agent workspace.")
     return candidate
+
+
+def list_workspace(root: Path, folder: Path | None = None) -> List[Dict[str, Any]]:
+    """Every file under ``folder`` (default: the whole workspace), sorted by path."""
+    root = root.resolve()
+    files: List[Dict[str, Any]] = []
+    for path in sorted((folder or root).rglob("*")):
+        if not path.is_file() or not _inside(root, path.resolve()):
+            continue
+        stat = path.stat()
+        files.append(
+            {
+                "path": path.relative_to(root).as_posix(),
+                "bytes": stat.st_size,
+                "modified_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+            }
+        )
+    return files
+
+
+def _resolve(ctx: ToolContext, relative_path: str) -> Path:
+    return resolve_in_workspace(ctx.settings.agent_workspace_path, relative_path)
 
 
 class WriteInput(ToolInput):
@@ -70,10 +102,7 @@ def _list(ctx: ToolContext, args: ListInput) -> Dict[str, Any]:
     folder = _resolve(ctx, args.folder) if args.folder else root
     if not folder.is_dir():
         raise ToolError(f"No such folder in the workspace: {args.folder}")
-    files: List[Dict[str, Any]] = []
-    for path in sorted(folder.rglob("*")):
-        if path.is_file():
-            files.append({"path": str(path.relative_to(root)), "bytes": path.stat().st_size})
+    files = list_workspace(root, folder)
     return {
         "workspace": str(root),
         "files": files[:_MAX_LISTED],

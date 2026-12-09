@@ -1,0 +1,16 @@
+# Keep secrets, local data and environments out of the image build.
+.env
+.env.*
+!.env.example
+artifacts/
+.git/
+.github/
+.venv/
+venv/
+venv*/
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.DS_Store
+tests/
+docs/

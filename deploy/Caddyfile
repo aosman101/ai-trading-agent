@@ -1,0 +1,7 @@
+# HTTPS in front of the dashboard. Caddy fetches and renews the certificate
+# for DOMAIN by itself; the domain's DNS A record must point at this server
+# and ports 80 and 443 must be open.
+{$DOMAIN} {
+	encode gzip
+	reverse_proxy api:8000
+}

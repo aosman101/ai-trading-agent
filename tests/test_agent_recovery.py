@@ -208,3 +208,73 @@ def test_keep_alive_stops_beating_when_the_work_ends(store):
 
     assert store.get_task(task["id"])["heartbeat_at"] == after
     assert not [thread for thread in threading.enumerate() if thread.name.startswith("agent-heartbeat")]
+
+
+# ----------------------------------------------------------------------
+# Windows: the same cross-process lock, through msvcrt
+# ----------------------------------------------------------------------
+
+
+class _FakeMsvcrt:
+    LK_LOCK = 1
+    LK_UNLCK = 0
+
+    def __init__(self, busy_attempts: int = 0) -> None:
+        self.calls: list[tuple[int, int]] = []
+        self.busy_attempts = busy_attempts
+
+    def locking(self, fileno: int, mode: int, nbytes: int) -> None:
+        self.calls.append((mode, nbytes))
+        if mode == self.LK_LOCK and self.busy_attempts:
+            self.busy_attempts -= 1
+            # What Windows raises after ten seconds of trying a held lock.
+            raise OSError(36, "Resource deadlock avoided")
+
+
+def test_on_windows_every_change_is_made_under_an_msvcrt_lock(tmp_path, monkeypatch):
+    import app.agent.store as store_module
+
+    fake = _FakeMsvcrt()
+    monkeypatch.setattr(store_module, "fcntl", None)
+    monkeypatch.setattr(store_module, "msvcrt", fake)
+    store = AgentStore(Settings(data_dir=str(tmp_path)))
+
+    task = store.create_task("Runs on Windows")
+
+    assert store.get_task(task["id"])["goal"] == "Runs on Windows"
+    assert fake.calls == [(fake.LK_LOCK, 1), (fake.LK_UNLCK, 1)]
+
+
+def test_on_windows_a_held_lock_is_waited_for_not_skipped(tmp_path, monkeypatch):
+    import app.agent.store as store_module
+
+    fake = _FakeMsvcrt(busy_attempts=2)
+    monkeypatch.setattr(store_module, "fcntl", None)
+    monkeypatch.setattr(store_module, "msvcrt", fake)
+    store = AgentStore(Settings(data_dir=str(tmp_path)))
+
+    store.create_task("Waits its turn")
+
+    assert [mode for mode, _ in fake.calls] == [fake.LK_LOCK, fake.LK_LOCK, fake.LK_LOCK, fake.LK_UNLCK]
+
+
+def test_a_momentary_sharing_clash_on_replace_is_retried(tmp_path, monkeypatch):
+    import app.agent.store as store_module
+
+    real_replace = store_module.os.replace
+    clashes = {"left": 2}
+
+    def flaky_replace(source, target):
+        if clashes["left"]:
+            clashes["left"] -= 1
+            raise PermissionError(13, "The process cannot access the file")
+        real_replace(source, target)
+
+    monkeypatch.setattr(store_module.os, "replace", flaky_replace)
+    monkeypatch.setattr(store_module, "_SHARING_RETRY_SECONDS", 0)
+    store = AgentStore(Settings(data_dir=str(tmp_path)))
+
+    task = store.create_task("Saved despite a clash")
+
+    assert clashes["left"] == 0
+    assert store.get_task(task["id"])["goal"] == "Saved despite a clash"

@@ -250,6 +250,19 @@ function renderInbox(items) {
   }).join("");
 }
 
+function statusPill(status) {
+  const safe = escapeHtml(status || "unknown");
+  return `<span class="pill ${safe}">${safe}</span>`;
+}
+
+function renderUsage(usage) {
+  if (!usage || !(usage.input_tokens || usage.output_tokens)) {
+    return "";
+  }
+  const cached = usage.cache_read_input_tokens ? `, ${Number(usage.cache_read_input_tokens).toLocaleString()} read from cache` : "";
+  return `<p class="hint">Tokens: ${Number(usage.input_tokens || 0).toLocaleString()} in, ${Number(usage.output_tokens || 0).toLocaleString()} out${cached}.</p>`;
+}
+
 function renderTasks(tasks) {
   if (!tasks || tasks.length === 0) {
     return "<p>No tasks yet.</p>";
@@ -258,11 +271,12 @@ function renderTasks(tasks) {
     const steps = (task.steps || []).map((step) => `${step.summary || step.tool} [${step.status}]`).join("\n");
     return `
       <div class="task-entry">
-        <p><span class="pill">${escapeHtml(task.status)}</span> <strong>${escapeHtml(task.goal)}</strong></p>
+        <p>${statusPill(task.status)} <strong>${escapeHtml(task.goal)}</strong></p>
         <p class="hint">${escapeHtml(task.created_at || "")} · ${escapeHtml(task.id)}</p>
         ${steps ? `<pre>${escapeHtml(steps)}</pre>` : ""}
         ${task.result ? `<pre>${escapeHtml(task.result)}</pre>` : ""}
         ${task.error ? `<p><strong>Problem:</strong> ${escapeHtml(task.error)}</p>` : ""}
+        ${renderUsage(task.usage)}
       </div>
     `;
   }).join("");
@@ -342,8 +356,143 @@ agentInboxEl.addEventListener("click", (event) => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Setup check
+// ---------------------------------------------------------------------------
+
+const agentSetupEl = document.getElementById("agentSetup");
+const setupOnlineButtonEl = document.getElementById("setupOnlineButton");
+const SETUP_LABELS = { ok: "ok", warn: "check", missing: "missing", off: "optional" };
+
+function renderSetup(report) {
+  const summary = report.ready
+    ? "Ready: the agent can run tasks."
+    : "Not ready: fix the items marked missing.";
+  const items = (report.checks || []).map((check) => {
+    const fix = check.fix && check.status !== "ok"
+      ? `<div class="fix">${check.status === "off" ? "To set up" : "Fix"}: ${escapeHtml(check.fix)}</div>`
+      : "";
+    return `
+      <li>
+        <span class="pill ${escapeHtml(check.status)}">${escapeHtml(SETUP_LABELS[check.status] || check.status)}</span>
+        <strong>${escapeHtml(check.label)}</strong>
+        <div class="hint">${escapeHtml(check.detail)}</div>
+        ${fix}
+      </li>
+    `;
+  }).join("");
+  const when = report.online ? "Checked online" : "Checked settings only";
+  return `
+    <p class="setup-summary">${escapeHtml(summary)}</p>
+    <p class="hint">${escapeHtml(when)} at ${escapeHtml(report.checked_at || "")}.</p>
+    <ul class="setup-list">${items}</ul>
+  `;
+}
+
+async function refreshSetup(online = false) {
+  setupOnlineButtonEl.disabled = true;
+  if (online) {
+    agentSetupEl.innerHTML = "<p>Asking Anthropic...</p>";
+  }
+  try {
+    agentSetupEl.innerHTML = renderSetup(await apiFetch(`/api/agent/setup?online=${online}`));
+  } catch (error) {
+    agentSetupEl.innerHTML = `<p><strong>Setup check failed:</strong> ${escapeHtml(error.message)}</p>`;
+  } finally {
+    setupOnlineButtonEl.disabled = false;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Agent files
+// ---------------------------------------------------------------------------
+
+const agentFilesEl = document.getElementById("agentFiles");
+const fileViewerTitleEl = document.getElementById("fileViewerTitle");
+const fileViewerActionsEl = document.getElementById("fileViewerActions");
+const fileViewerContentEl = document.getElementById("fileViewerContent");
+let openFile = null;
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function refreshFiles() {
+  try {
+    const payload = await apiFetch("/api/agent/files");
+    const files = payload.files || [];
+    if (files.length === 0) {
+      agentFilesEl.innerHTML = "<li class=\"hint\">No files yet. The agent saves its work here as it goes.</li>";
+      return;
+    }
+    const rows = files.map((file) => `
+      <li>
+        <button type="button" data-file-path="${escapeHtml(file.path)}" class="${openFile && openFile.path === file.path ? "active" : ""}">
+          ${escapeHtml(file.path)}
+          <span class="hint">· ${escapeHtml(formatBytes(file.bytes))} · ${escapeHtml((file.modified_at || "").slice(0, 16).replace("T", " "))}</span>
+        </button>
+      </li>
+    `).join("");
+    const more = payload.not_shown ? `<li class="hint">${escapeHtml(payload.not_shown)} more not shown.</li>` : "";
+    agentFilesEl.innerHTML = rows + more;
+  } catch (error) {
+    agentFilesEl.innerHTML = `<li><strong>Files error:</strong> ${escapeHtml(error.message)}</li>`;
+  }
+}
+
+async function showFile(path) {
+  fileViewerTitleEl.textContent = `Opening ${path}...`;
+  try {
+    const file = await apiFetch(`/api/agent/files/content?path=${encodeURIComponent(path)}`);
+    openFile = file;
+    fileViewerTitleEl.textContent = `${file.path} (${file.characters} characters)`;
+    fileViewerContentEl.textContent = file.content;
+    fileViewerContentEl.hidden = false;
+    fileViewerActionsEl.hidden = false;
+    await refreshFiles();
+  } catch (error) {
+    fileViewerTitleEl.textContent = error.message;
+  }
+}
+
+function downloadOpenFile() {
+  if (!openFile) return;
+  const blob = new Blob([openFile.content], { type: "text/plain;charset=utf-8" });
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(blob);
+  link.download = openFile.path.split("/").pop() || "agent-file.txt";
+  link.click();
+  URL.revokeObjectURL(link.href);
+}
+
+async function copyOpenFile() {
+  if (!openFile) return;
+  try {
+    await navigator.clipboard.writeText(openFile.content);
+    fileViewerTitleEl.textContent = `${openFile.path}: copied.`;
+  } catch (error) {
+    fileViewerTitleEl.textContent = "Copying needs HTTPS or localhost; select the text instead.";
+  }
+}
+
+agentFilesEl.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-file-path]");
+  if (button) {
+    showFile(button.dataset.filePath);
+  }
+});
+document.getElementById("filesRefreshButton").addEventListener("click", refreshFiles);
+document.getElementById("fileDownloadButton").addEventListener("click", downloadOpenFile);
+document.getElementById("fileCopyButton").addEventListener("click", copyOpenFile);
+setupOnlineButtonEl.addEventListener("click", () => refreshSetup(true));
+
 refreshDashboard();
 refreshAgent();
+refreshFiles();
+refreshSetup(false);
 setInterval(refreshDashboard, 10000);
 setInterval(refreshAgent, 10000);
+setInterval(refreshFiles, 30000);
 sendSignalButtonEl.addEventListener("click", sendSignal);

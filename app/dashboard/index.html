@@ -38,6 +38,26 @@
     button.secondary { background: #4b5563; }
     button.secondary:hover { background: #374151; }
     .task-entry { border-top: 1px solid #374151; padding-top: 12px; margin-top: 12px; }
+    .pill.ok, .pill.completed, .pill.executed, .pill.done { background: #065f46; }
+    .pill.warn, .pill.stopped, .pill.refused { background: #92400e; }
+    .pill.missing, .pill.failed, .pill.interrupted, .pill.rejected { background: #991b1b; }
+    .pill.running, .pill.executing { background: #1e40af; }
+    .card-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .card-head button { width: auto; }
+    .setup-summary { font-weight: 600; margin: 8px 0; }
+    .setup-list { list-style: none; padding: 0; margin: 0; }
+    .setup-list li { border-top: 1px solid #374151; padding: 10px 0; }
+    [hidden] { display: none !important; }
+    .setup-list .fix { color: #fcd34d; font-size: 13px; margin-top: 4px; }
+    .setup-list .hint { margin-top: 4px; }
+    .files-layout { display: grid; grid-template-columns: minmax(220px, 1fr) 2fr; gap: 16px; }
+    @media (max-width: 800px) { .files-layout { grid-template-columns: 1fr; } }
+    .file-list { list-style: none; padding: 0; margin: 0; max-height: 420px; overflow-y: auto; }
+    .file-list button { background: transparent; text-align: left; font-weight: 400; padding: 8px; border-radius: 6px; }
+    .file-list button:hover, .file-list button.active { background: #374151; }
+    .file-viewer pre { white-space: pre-wrap; word-break: break-word; background: #111827; padding: 12px; border-radius: 8px; max-height: 420px; overflow-y: auto; }
+    .viewer-actions { display: flex; gap: 8px; }
+    .viewer-actions button { width: auto; }
   </style>
 </head>
 <body>
@@ -67,6 +87,34 @@
   <div class="card" style="margin-bottom: 16px;">
     <h2>Agent Tasks</h2>
     <div id="agentTasks">Loading...</div>
+  </div>
+
+  <div class="card" style="margin-bottom: 16px;">
+    <div class="card-head">
+      <h2>Agent Files</h2>
+      <button id="filesRefreshButton" type="button" class="secondary">Refresh list</button>
+    </div>
+    <p class="hint">Plans, research, copy and listings the agent has saved in its workspace.</p>
+    <div class="files-layout">
+      <ul id="agentFiles" class="file-list"><li>Loading...</li></ul>
+      <div class="file-viewer">
+        <p id="fileViewerTitle" class="hint">Pick a file to read it here.</p>
+        <div id="fileViewerActions" class="viewer-actions" hidden>
+          <button id="fileCopyButton" type="button" class="secondary">Copy</button>
+          <button id="fileDownloadButton" type="button" class="secondary">Download</button>
+        </div>
+        <pre id="fileViewerContent" hidden></pre>
+      </div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-bottom: 16px;">
+    <div class="card-head">
+      <h2>Setup</h2>
+      <button id="setupOnlineButton" type="button">Test Anthropic connection</button>
+    </div>
+    <p class="hint">What is connected and what is missing. Secrets are never shown, only whether they are set. The test call is free.</p>
+    <div id="agentSetup">Loading...</div>
   </div>
 
   <div class="grid">

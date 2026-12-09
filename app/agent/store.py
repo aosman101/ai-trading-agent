@@ -4,15 +4,23 @@ import json
 import os
 import secrets
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, ContextManager, Dict, Iterator, List, TypeVar
 
-try:  # POSIX only; on Windows the store runs without cross-process locks.
+# The API, the worker and the command line are separate processes sharing
+# these files, so changes are serialised with an OS file lock: flock on Linux
+# and macOS, msvcrt on Windows.
+try:
     import fcntl
-except ImportError:  # pragma: no cover
+except ImportError:  # pragma: no cover - Windows
     fcntl = None  # type: ignore[assignment]
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - Linux and macOS
+    msvcrt = None  # type: ignore[assignment]
 
 from app.config import Settings, get_settings
 from app.utils.logging import get_logger
@@ -37,6 +45,11 @@ RUNNING = "running"
 INTERRUPTED = "interrupted"
 
 _MAX_TASKS_KEPT = 200
+
+# Windows will not replace or open a file another process is replacing or
+# reading at that instant; such clashes last milliseconds, so wait them out.
+_SHARING_RETRIES = 20
+_SHARING_RETRY_SECONDS = 0.05
 
 # Work in progress refreshes a heartbeat. With no heartbeat for this long the
 # process doing the work is taken to be gone: six beats missed in a row.
@@ -63,6 +76,41 @@ def _new_id(prefix: str) -> str:
     return f"{prefix}_{secrets.token_hex(4)}"
 
 
+def _lock(handle: Any) -> None:
+    if fcntl is not None:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+    elif msvcrt is not None:
+        handle.seek(0)
+        while True:
+            try:
+                # Locks the first byte; LK_LOCK itself retries for about ten
+                # seconds before giving up, so keep waiting as flock would.
+                msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+                return
+            except OSError:
+                logger.info("Waiting for another process to finish with %s", handle.name)
+
+
+def _unlock(handle: Any) -> None:
+    if fcntl is not None:
+        fcntl.flock(handle, fcntl.LOCK_UN)
+    elif msvcrt is not None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def _patiently(action: Callable[[], T]) -> T:
+    """Run a file operation, retrying briefly on Windows sharing clashes."""
+    for attempt in range(_SHARING_RETRIES):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == _SHARING_RETRIES - 1:
+                raise
+            time.sleep(_SHARING_RETRY_SECONDS)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 class AgentStore:
     """Tasks, the owner inbox, ventures and the income ledger, kept as local JSON.
 
@@ -86,26 +134,28 @@ class AgentStore:
     def _locked(self, name: str) -> Iterator[None]:
         lock_path = self.base_path / f".{name}.lock"
         with lock_path.open("a", encoding="utf-8") as handle:
-            if fcntl is not None:
-                fcntl.flock(handle, fcntl.LOCK_EX)
+            _lock(handle)
             try:
                 yield
             finally:
-                if fcntl is not None:
-                    fcntl.flock(handle, fcntl.LOCK_UN)
+                _unlock(handle)
 
     def _read(self, name: str) -> List[Dict[str, Any]]:
         path = self.base_path / f"{name}.json"
         if not path.exists():
             return []
-        with path.open("r", encoding="utf-8") as handle:
-            return json.load(handle)
+
+        def load() -> List[Dict[str, Any]]:
+            with path.open("r", encoding="utf-8") as handle:
+                return json.load(handle)
+
+        return _patiently(load)
 
     def _write(self, name: str, rows: List[Dict[str, Any]]) -> None:
         path = self.base_path / f"{name}.json"
         temporary = path.with_name(path.name + ".tmp")
         temporary.write_text(json.dumps(rows, default=str, indent=1), encoding="utf-8")
-        os.replace(temporary, path)
+        _patiently(lambda: os.replace(temporary, path))
 
     def _mutate(self, name: str, change: Callable[[List[Dict[str, Any]]], T]) -> T:
         with self._locked(name):

@@ -14,9 +14,11 @@ from pydantic import BaseModel, Field
 
 from app.agent.approvals import decide as decide_inbox_item
 from app.agent.core import GeneralAgent
-from app.agent.errors import InboxError
+from app.agent.errors import InboxError, ToolError
+from app.agent.setup_check import check_setup
 from app.agent.store import AgentStore
 from app.agent.tools.base import AgentResources
+from app.agent.tools.workspace import list_workspace, resolve_in_workspace
 from app.config import get_settings
 from app.db.supabase_client import TradeRepository
 from app.execution.alpaca_broker import AlpacaBroker
@@ -44,6 +46,9 @@ agent_store = AgentStore(settings)
 agent_resources = AgentResources(settings, repository=repository, broker=broker)
 # One agent task at a time in this process: tasks queue rather than overlap.
 _agent_task_lock = threading.Lock()
+# The dashboard's file viewer: how many files it lists, and the largest it opens.
+_MAX_FILES_LISTED = 500
+_MAX_FILE_VIEW_BYTES = 2_000_000
 
 dashboard_dir = Path(__file__).resolve().parent.parent / "dashboard"
 app.mount("/static", StaticFiles(directory=str(dashboard_dir)), name="static")
@@ -514,3 +519,51 @@ def agent_ventures(_: None = Depends(_require_api_auth)) -> JSONResponse:
     return JSONResponse(
         {"ventures": agent_store.list_ventures(), "ledger": agent_store.ledger_summary()["by_venture"]}
     )
+
+
+@app.get("/api/agent/setup")
+def agent_setup(
+    online: bool = Query(default=False, description="Also test the Anthropic credentials (a free call)"),
+    _: None = Depends(_require_api_auth),
+) -> JSONResponse:
+    """What is connected and what is missing. Reports whether each secret is set, never its value."""
+    return JSONResponse(check_setup(settings, online=online))
+
+
+@app.get("/api/agent/files")
+def agent_files(_: None = Depends(_require_api_auth)) -> JSONResponse:
+    """The files the agent has written: plans, research, copy, listings."""
+    files = list_workspace(settings.agent_workspace_path)
+    return JSONResponse(
+        {"files": files[:_MAX_FILES_LISTED], "not_shown": max(0, len(files) - _MAX_FILES_LISTED)}
+    )
+
+
+@app.get("/api/agent/files/content")
+def agent_file_content(
+    path: str = Query(min_length=1, max_length=1000),
+    _: None = Depends(_require_api_auth),
+) -> JSONResponse:
+    """One text file from the agent workspace. Paths outside the workspace are refused."""
+    root = settings.agent_workspace_path.resolve()
+    try:
+        target = resolve_in_workspace(root, path)
+    except ToolError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if not target.is_file():
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No such file in the workspace")
+    if target.stat().st_size > _MAX_FILE_VIEW_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail="This file is too large to show here; open it on the server.",
+        )
+    try:
+        text = target.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is None or "\x00" in text:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Only text files can be shown here.",
+        )
+    return JSONResponse({"path": target.relative_to(root).as_posix(), "content": text, "characters": len(text)})

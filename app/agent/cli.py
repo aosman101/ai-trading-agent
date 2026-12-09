@@ -7,11 +7,13 @@ from typing import Any, Dict, List, Sequence
 from app.agent.approvals import decide
 from app.agent.core import GeneralAgent
 from app.agent.errors import InboxError
+from app.agent.setup_check import check_setup
 from app.agent.store import PENDING, AgentStore
 from app.config import get_settings
 from app.utils.logging import configure_logging
 
 _STEP_MARKS = {"ok": "done", "queued": "waiting for you", "error": "failed"}
+_CHECK_MARKS = {"ok": "[ ok ]", "warn": "[warn]", "missing": "[MISS]", "off": "[ -- ]"}
 
 
 def _print_event(event: Dict[str, Any]) -> None:
@@ -110,6 +112,25 @@ def _cmd_ventures(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_check(args: argparse.Namespace) -> int:
+    if args.online:
+        print("Setup check, including a free test call to Anthropic...\n")
+    else:
+        print("Setup check (settings and disk only; add --online to test the Anthropic credentials)\n")
+    report = check_setup(get_settings(), online=args.online)
+    for check in report["checks"]:
+        print(f"  {_CHECK_MARKS.get(check['status'], check['status'])} {check['label']}")
+        print(f"         {check['detail']}")
+        if check["fix"] and check["status"] != "ok":
+            prefix = "To set up" if check["status"] == "off" else "Fix"
+            print(f"         {prefix}: {check['fix']}")
+    if report["ready"]:
+        print("\nReady: the agent can run tasks. Items marked -- are optional.")
+        return 0
+    print("\nNot ready: fix the items marked MISS, then run this again.")
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m app.agent", description="General income agent")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -139,6 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     ventures = commands.add_parser("ventures", help="Show ventures and money in/out")
     ventures.set_defaults(func=_cmd_ventures)
+
+    check = commands.add_parser("check", help="Check what is connected and what is missing")
+    check.add_argument("--online", action="store_true", help="Also test the Anthropic credentials (free)")
+    check.set_defaults(func=_cmd_check)
     return parser
 
 
