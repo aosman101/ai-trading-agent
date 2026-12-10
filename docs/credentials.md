@@ -63,4 +63,4 @@ TFT and LightGBM forecasts. Without them the ensemble runs on the local models.
 ## Model integrity (required on a server)
 
 Set `MODEL_HMAC_SECRET` to a long random value so local model files are verified with a secret
-of your own rather than the development default.
+of your own rather than the development default. `deploy/install.sh` generates one for you.

@@ -114,7 +114,7 @@ flowchart LR
 
 ## Run it on a server
 
-The agent is meant to run all day on a small cloud server (Ubuntu or Debian). One script installs Docker, asks for your keys without echoing them, writes `.env`, builds, starts and runs `check`:
+The agent is meant to run all day on a small cloud server (Ubuntu or Debian). One script installs Docker, asks for your Anthropic key (input hidden), writes `.env` with paper trading on and generated `API_BEARER_TOKEN` / `MODEL_HMAC_SECRET`, builds, starts and runs `check`:
 
 ```bash
 git clone https://github.com/aosman101/ai-trading-agent.git && cd ai-trading-agent

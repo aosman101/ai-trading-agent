@@ -22,8 +22,8 @@ bash deploy/install.sh                            # dashboard on the server's lo
 DOMAIN=agent.example.com bash deploy/install.sh   # also serve it over HTTPS
 ```
 
-The script installs Docker if needed, asks for your keys without echoing them, writes `.env`
-(generating `API_BEARER_TOKEN`), builds and starts the containers, runs
+The script installs Docker if needed, asks for your Anthropic key (input hidden), writes `.env`
+in paper mode (generating `API_BEARER_TOKEN` and `MODEL_HMAC_SECRET`), builds and starts the containers, runs
 `python -m app.agent check --online` and prints the dashboard link. Run it again to update:
 it keeps the existing `.env`.
 
