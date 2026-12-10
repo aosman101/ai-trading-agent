@@ -12,7 +12,31 @@ For CPU-only inference and small nightly retraining:
 
 If you want faster TFT / FinBERT work, add a separate GPU training worker later. Keep the execution worker on CPU.
 
-## Docker deployment
+## One-command install (recommended)
+
+On a fresh Ubuntu or Debian server:
+
+```bash
+git clone https://github.com/aosman101/ai-trading-agent.git && cd ai-trading-agent
+bash deploy/install.sh                            # dashboard on the server's localhost only
+DOMAIN=agent.example.com bash deploy/install.sh   # also serve it over HTTPS
+```
+
+The script installs Docker if needed, asks for your keys without echoing them, writes `.env`
+(generating `API_BEARER_TOKEN`), builds and starts the containers, runs
+`python -m app.agent check --online` and prints the dashboard link. Run it again to update:
+it keeps the existing `.env`.
+
+- **With `DOMAIN`:** the `https` compose profile starts Caddy (`deploy/Caddyfile`), which gets
+  and renews a certificate. The domain's DNS A record must point at the server and ports 80
+  and 443 must be open.
+- **Without `DOMAIN`:** the dashboard listens on the server's localhost only. Open it through
+  an SSH tunnel: `ssh -L 8000:localhost:8000 you@SERVER_IP`, then
+  `http://localhost:8000/?token=YOUR_TOKEN`.
+
+Where each key comes from: [`credentials.md`](credentials.md).
+
+## Docker deployment (by hand)
 
 1. Install Docker and Docker Compose.
 2. Copy the project to the server.
@@ -24,7 +48,8 @@ If you want faster TFT / FinBERT work, add a separate GPU training worker later.
 8. Run:
 
 ```bash
-docker compose up -d --build
+docker compose up -d --build                    # api + worker
+docker compose --profile https up -d --build    # + Caddy HTTPS for DOMAIN in .env
 ```
 
 This starts:
