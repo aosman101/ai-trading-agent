@@ -18,6 +18,17 @@ def no_ambient_credentials(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def packages_installed(monkeypatch):
+    """Act as if every optional package is installed, whatever this machine has.
+
+    Tests about a missing package override this themselves.
+    """
+    from app.agent import setup_check
+
+    monkeypatch.setattr(setup_check, "_installed", lambda name: True)
+
+
 def _settings(tmp_path, **overrides) -> Settings:
     values = {
         "data_dir": str(tmp_path / "data"),
