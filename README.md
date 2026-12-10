@@ -54,22 +54,31 @@ python -m app.agent check --online
 `check` tells you what is connected, what is missing and the exact fix for each. Nothing else is required to start: Shopify, Alpaca, Supabase and DSI each switch on when you add their keys.
 
 <details>
-<parameter name="summary"><b>What <code>check</code> prints</b></summary>
+<summary><b>What <code>check</code> prints</b></summary>
 
 ```
-  ok    Claude (Anthropic)   Anthropic accepted the credentials and the model is available.
-  MISS  Dashboard token      API_BEARER_TOKEN is not set ...
-        fix: Set API_BEARER_TOKEN in .env to a long random string ...
-  --    Shopify              Not connected. The agent can still research and draft.
-  --    Alpaca               Not connected. Trading stays off.
+Setup check, including a free test call to Anthropic...
+
+  [ ok ] Claude (Anthropic API)
+         Anthropic accepted the credentials and the model is available ...
+  [warn] Dashboard access (API_BEARER_TOKEN)
+         Not set: the dashboard can show the agent's work but cannot start tasks or approve anything.
+         Fix: Set API_BEARER_TOKEN in .env to a long random value ...
+  [ -- ] Shopify store
+         Not connected: the agent can research and write store copy, but not create drafts.
+         To set up: Set SHOPIFY_STORE_DOMAIN plus either SHOPIFY_ADMIN_TOKEN, or ...
+  [ -- ] Broker (Alpaca)
+         Not connected: trading cycles run with simulated orders.
   ...
+
+Ready: the agent can run tasks. Items marked -- are optional.
 ```
 
 It reports whether each secret is set, never its value. It exits non-zero until the agent can run, so scripts can use it. Without `--online` it only reads settings and disk; `--online` makes one free call to confirm the Anthropic credentials. The dashboard shows the same list in its **Setup** panel.
 </details>
 
 <details>
-<parameter name="summary"><b>Every command</b></summary>
+<summary><b>Every command</b></summary>
 
 ```bash
 python -m app.agent run "..."          # give it a task
@@ -116,7 +125,7 @@ DOMAIN=agent.example.com bash deploy/install.sh   # also serve it over HTTPS wit
 It is safe to run again: it updates the code, keeps an existing `.env` and restarts. At the end it prints the dashboard link.
 
 <details>
-<parameter name="summary"><b>Opening the dashboard</b></summary>
+<summary><b>Opening the dashboard</b></summary>
 
 - **With `DOMAIN`:** point the domain's DNS A record at the server and open ports 80 and 443. Caddy ([`deploy/Caddyfile`](deploy/Caddyfile)) gets and renews the certificate. Browse to `https://DOMAIN/?token=YOUR_TOKEN`.
 - **Without `DOMAIN`:** tunnel from your own computer: `ssh -L 8000:localhost:8000 you@SERVER_IP`, then browse to `http://localhost:8000/?token=YOUR_TOKEN`.
@@ -125,7 +134,7 @@ The token is saved in your browser after the first visit. Keep the link private:
 </details>
 
 <details>
-<parameter name="summary"><b>Docker by hand</b></summary>
+<summary><b>Docker by hand</b></summary>
 
 ```bash
 docker compose up -d --build                      # api + worker
@@ -133,7 +142,7 @@ docker compose --profile https up -d --build      # + Caddy for HTTPS (needs DOM
 docker compose exec api python -m app.agent check --online
 ```
 
-Server sizing and hardening: [`docs/deployment.md`](docs/deployment.md).
+Server sizing and hardening: [`docs/deployment.md`](docs/deployment.md). Getting each key: [`docs/credentials.md`](docs/credentials.md).
 </details>
 
 ### The dashboard
@@ -159,7 +168,7 @@ flowchart LR
 ```
 
 <details>
-<parameter name="summary"><b>Models and strategies</b></summary>
+<summary><b>Models and strategies</b></summary>
 
 NHITS, TFT and LightGBM are served remotely by the Deep Stock Insights (DSI) platform, not trained locally.
 
@@ -175,7 +184,7 @@ Five rule-based strategies compete via live backtest performance: **Momentum**, 
 </details>
 
 <details>
-<parameter name="summary"><b>Risk management</b></summary>
+<summary><b>Risk management</b></summary>
 
 - Deterministic bull/bear/risk review: trades need enough active model agreement before sizing.
 - Five-tier portfolio ratings: buy, overweight, hold, underweight, sell.
@@ -191,7 +200,7 @@ Five rule-based strategies compete via live backtest performance: **Momentum**, 
 </details>
 
 <details>
-<parameter name="summary"><b>Decision flow, step by step</b></summary>
+<summary><b>Decision flow, step by step</b></summary>
 
 1. Fetch OHLCV, compute 30+ indicators, score news/Reddit with FinBERT.
 2. Pull DSI forecasts (with fallback observability) and local iTransformer if enabled.
@@ -213,12 +222,12 @@ Trading models: `python -m scripts.bootstrap_models` (FinBERT / PPO / DQN / iTra
 Everything is in `.env` (see [`.env.example`](.env.example) for all of it). `python -m app.agent check` tells you which of these matter for what you want to do.
 
 <details>
-<parameter name="summary"><b>Key settings</b></summary>
+<summary><b>Key settings</b></summary>
 
 ```env
 # Agent
 ANTHROPIC_API_KEY=...         # or `ant auth login` on your own computer
-AGENT_APPROVAL_MODE=normal    # strict = every outside change waits for you
+AGENT_APPROVAL_MODE=standard  # strict = every outside change waits for you
 AGENT_DAILY_GOAL=...          # optional: the worker gives the agent this goal once a day
 SHOPIFY_STORE_DOMAIN=...      # plus Shopify credentials, to let it build the store
 
@@ -250,7 +259,7 @@ DSI_PASSWORD=...
 ## API
 
 <details>
-<parameter name="summary"><b>Agent endpoints</b></summary>
+<summary><b>Agent endpoints</b></summary>
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
@@ -272,7 +281,7 @@ curl -X POST localhost:8000/api/agent/tasks \
 </details>
 
 <details>
-<parameter name="summary"><b>Trading endpoints</b></summary>
+<summary><b>Trading endpoints</b></summary>
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
@@ -304,7 +313,7 @@ python -m pytest            # no GPU, model downloads or API keys needed
 ```
 
 <details>
-<parameter name="summary"><b>Project structure</b></summary>
+<summary><b>Project structure</b></summary>
 
 ```
 app/
@@ -329,4 +338,4 @@ tests/  scripts/  docs/  Dockerfile  docker-compose.yml
 
 ## Docs
 
-[`docs/agent.md`](docs/agent.md) · [`docs/setup.md`](docs/setup.md) · [`docs/deployment.md`](docs/deployment.md) · [`docs/self_learning.md`](docs/self_learning.md) · [`docs/live_transition.md`](docs/live_transition.md)
+[`docs/agent.md`](docs/agent.md) · [`docs/credentials.md`](docs/credentials.md) · [`docs/setup.md`](docs/setup.md) · [`docs/deployment.md`](docs/deployment.md) · [`docs/self_learning.md`](docs/self_learning.md) · [`docs/live_transition.md`](docs/live_transition.md)
